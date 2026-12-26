@@ -36,36 +36,75 @@ let reborrow_ashared_loans (span : Meta.span) (loop_id : LoopId.id option)
   (* Map from the fresh sids to the original symbolic values *)
   let sid_subst = ref [] in
 
+  (* Per reborrow (see [push_abs_for_shared_value]):
+     - map from the original regions to the fresh regions we use to refresh
+       the live regions which are not owned by the abstraction owning the
+       reborrowed loan
+     - the types (with the regions refreshed) of the fresh symbolic values
+       introduced when copying the shared value *)
+  let fresh_regions = ref RegionId.Map.empty in
+  let fresh_sid_tys = ref SymbolicValueId.Map.empty in
+
   (* Return the same value but where:
      - the shared loans have been removed
      - the symbolic values have been replaced with fresh symbolic values
      - the region ids found in the value and belonging to the set [rids] have
        been substituted with [nrid]
+     - the other live regions have been refreshed to fresh regions (which we
+       track in [fresh_regions]): we need those fresh regions because we
+       introduce, for every one of them, a fresh abstraction owning the region
+       and containing loan projectors over the fresh symbolic values (see
+       [push_abs_for_shared_value]). This way, when the fresh symbolic values
+       are expanded (typically because of a match), the loans for the nested
+       borrows they contain are registered in those abstractions - otherwise
+       the nested borrows inside the copy would be dangling (no loan).
      - the shared borrows have been given fresh shared borrow ids: as we are
        duplicating the shared value inside a new shared loan, the shared borrows
        it contains (nested borrows below a shared borrow) become fresh
        *instances* of the same loans, exactly as when copying a shared value
        (see [InterpExpressions.copy_value])
-  *)
+
+     Rem.: refreshing the regions of the copy is what we do when copying symbolic
+     values containing borrows (see [InterpExpressions.copy_value]) or when
+     joining such values (see [InterpMatchCtxs]). *)
   let mk_value_with_fresh_sids_no_shared_loans (rids : region_set)
       (nrid : RegionId.id) (v : tvalue) : tvalue =
     (* Remove the shared loans *)
     let v = value_remove_shared_loans v in
     (* Substitute the symbolic values and the region *)
-    Substitute.tvalue_subst_ids
+    let r_subst (r : RegionId.id) : RegionId.id =
+      if RegionSet.mem (RVar (Free r)) rids then nrid
+      else if RegionId.Set.mem r ctx.ended_regions then r
+        (* The region is ended: don't refresh it *)
+      else
+        (* Live region which is not owned by the source abstraction: refresh
+           it, so that the loans for the nested borrows inside the copy are
+           owned by a fresh abstraction (see [push_abs_for_shared_value]) *)
+        match RegionId.Map.find_opt r !fresh_regions with
+        | Some nr -> nr
+        | None ->
+            let nr = ctx.fresh_region_id () in
+            fresh_regions := RegionId.Map.add r nr !fresh_regions;
+            nr
+    in
+    let subst =
       {
         (Substitute.no_abs_id_subst span) with
-        r_subst =
-          (fun r -> if RegionSet.mem (RVar (Free r)) rids then nrid else r);
+        r_subst;
         ssubst =
           (fun id ->
             let nid = ctx.fresh_symbolic_value_id () in
             let sv = SymbolicValueId.Map.find id absl_id_maps.sids_to_values in
             sid_subst := (nid, sv) :: !sid_subst;
+            (* Compute the type of the fresh symbolic value, with the regions
+               refreshed *)
+            let nty = Substitute.ty_subst_rids span r_subst sv.sv_ty in
+            fresh_sid_tys := SymbolicValueId.Map.add nid nty !fresh_sid_tys;
             nid);
         sbsubst = (fun _ -> ctx.fresh_shared_borrow_id ());
       }
-      v
+    in
+    Substitute.tvalue_subst_ids subst v
   in
 
   let fresh_absl = ref [] in
@@ -97,6 +136,11 @@ let reborrow_ashared_loans (span : Meta.span) (loop_id : LoopId.id option)
   let push_abs_for_shared_value (abs : abs) (sv : tvalue) (rty : ty option)
       (lid : BorrowId.id) (sid : SharedBorrowId.id) :
       BorrowId.id * SharedBorrowId.id =
+    (* Reset the per-reborrow state which tracks the refreshed regions and
+       the fresh symbolic values introduced when copying the shared value *)
+    fresh_regions := RegionId.Map.empty;
+    fresh_sid_tys := SymbolicValueId.Map.empty;
+
     (* Create fresh borrows (for the reborrow) *)
     let nlid = ctx.fresh_borrow_id () in
     let nsid = ctx.fresh_shared_borrow_id () in
@@ -140,7 +184,23 @@ let reborrow_ashared_loans (span : Meta.span) (loop_id : LoopId.id option)
     let borrow_value = mk_tavalue span borrow_rty borrow_value in
 
     (* Create the abstraction *)
-    let avalues = [ borrow_value; loan_value ] in
+    (* We also add loan projectors over the fresh symbolic values whose type
+       contains the region owned by this abstraction ([nrid]): this way, when
+       those symbolic values are expanded, the loans for the nested borrows
+       they contain are registered in this abstraction - see the comments for
+       [mk_value_with_fresh_sids_no_shared_loans]. *)
+    let avalues =
+      [ borrow_value; loan_value ]
+      @ List.filter_map
+          (fun (nid, nty) ->
+            if
+              ty_has_regions_in_set ctx.type_ctx.type_infos
+                (RegionSet.singleton (RVar (Free nrid)))
+                nty
+            then Some (mk_aproj_loans PNone nid nty)
+            else None)
+          (SymbolicValueId.Map.bindings !fresh_sid_tys)
+    in
     let kind : abs_kind =
       match loop_id with
       | Some loop_id -> Loop loop_id
@@ -172,6 +232,67 @@ let reborrow_ashared_loans (span : Meta.span) (loop_id : LoopId.id option)
       }
     in
     fresh_absl := fresh_abs :: !fresh_absl;
+
+    (* Push, for every region we refreshed when copying the shared value, an
+       abstraction which owns the fresh region and contains loan projectors over
+       the fresh symbolic values which contain it: this way, when those symbolic
+       values are expanded, the loans for the nested borrows they contain are
+       registered in the proper abstraction - otherwise the nested borrows
+       inside the copy would be dangling (no loan).
+
+       This is the same thing we do when copying a symbolic value containing
+       borrows (see [InterpExpressions.copy_value]) or when joining such values
+       (see [InterpMatchCtxs]). *)
+    let push_abs_for_fresh_region (r : region) : unit =
+      let regions = RegionSet.singleton r in
+      let avalues =
+        List.filter_map
+          (fun (nid, nty) ->
+            if ty_has_regions_in_set ctx.type_ctx.type_infos regions nty then
+              Some (mk_aproj_loans PNone nid nty)
+            else None)
+          (SymbolicValueId.Map.bindings !fresh_sid_tys)
+      in
+      if avalues <> [] then begin
+        let cont : abs_cont option =
+          if with_abs_conts then
+            Some
+              {
+                output = Some (mk_etuple ~borrow_proj:true []);
+                input = Some (mk_etuple ~borrow_proj:false []);
+              }
+          else None
+        in
+        let fresh_abs =
+          {
+            abs_id = ctx.fresh_abs_id ();
+            kind;
+            can_end = true;
+            parents = AbsId.Set.empty;
+            ended_subabs = AbsLevelSet.empty;
+            regions = { owned = regions };
+            avalues;
+            cont;
+          }
+        in
+        fresh_absl := fresh_abs :: !fresh_absl
+      end
+    in
+    RegionId.Map.iter
+      (fun _ nrid -> push_abs_for_fresh_region (RVar (Free nrid)))
+      !fresh_regions;
+    (* The static region is not refreshed: if the copied value contains it (note
+       that it may be hidden in ADTs), we introduce an abstraction which owns
+       it - this being said, we never consider the static region as ended. *)
+    if
+      List.exists
+        (fun (_, nty) ->
+          ty_has_regions_in_set ctx.type_ctx.type_infos
+            (RegionSet.singleton RStatic)
+            nty)
+        (SymbolicValueId.Map.bindings !fresh_sid_tys)
+    then push_abs_for_fresh_region RStatic;
+
     (nlid, nsid)
   in
 

@@ -742,7 +742,18 @@ let tavalue_add_marker (span : Meta.span) (ctx : eval_ctx) (pm : proj_marker)
   let obj =
     object
       inherit [_] map_tavalue as super
-      method! visit_borrow_content _ _ = [%craise] span "Unexpected borrow"
+
+      method! visit_borrow_content env bc =
+        (* Shared borrows can be nested inside the shared values of loans
+           (nested borrows below a shared borrow): we keep them as they are,
+           as they reference loans owned by other abstractions. The values are
+           matched later, when merging the marked abstractions. *)
+        (match bc with
+        | VSharedBorrow _ -> ()
+        | VMutBorrow _ | VReservedMutBorrow _ ->
+            [%craise] span "Unexpected borrow");
+        super#visit_borrow_content env bc
+
       method! visit_loan_content _ _ = [%craise] span "Unexpected loan"
 
       method! visit_proj_marker _ pm =

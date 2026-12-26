@@ -2120,8 +2120,12 @@ let destructure_abs (span : Meta.span) (abs_kind : abs_kind) ~(can_end : bool)
         *)
         ([], v)
     | VBorrow _ ->
-        (* We don't support nested borrows for now *)
-        [%craise] span "Unreachable"
+        (* A borrow nested inside a shared value (a nested borrow below a
+           shared borrow): there is nothing to destructure - we keep the borrow
+           as it is, as it references a loan owned by another abstraction.
+           Note that mutable borrows inside shared values are rejected before
+           (see the [ASharedLoan] case in [list_avalues]). *)
+        ([], v)
     | VLoan lc -> (
         match lc with
         | VSharedLoan (bids, sv) ->
