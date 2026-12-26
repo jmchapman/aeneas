@@ -153,4 +153,108 @@ def shared_reborrow_from_input_test : Result Unit := do
 /- Unit test for [nested_shared_borrows::shared_reborrow_from_input_test] -/
 #guard (shared_reborrow_from_input_test).reducesTo ()
 
+/-- [nested_shared_borrows::DomainSeparationContext]
+    Source: 'tests/src/nested-shared-borrows.rs', lines 116:0-119:1
+    Visibility: public -/
+structure DomainSeparationContext where
+  context : Slice Std.U8
+  pre_hash_oid : Option (Array Std.U8 2#usize)
+
+/-- [nested_shared_borrows::use_nested_option_context]:
+    Source: 'tests/src/nested-shared-borrows.rs', lines 122:0-136:1
+    Visibility: public -/
+def use_nested_option_context
+  (dsc : Option DomainSeparationContext) (vk_hash : Slice Std.U8)
+  (message : Slice Std.U8) :
+  Result Std.U32
+  := do
+  let i := Slice.len vk_hash
+  let acc ← lift (UScalar.cast .U32 i)
+  match dsc with
+  | none =>
+    let i1 := Slice.len message
+    let i2 ← lift (UScalar.cast .U32 i1)
+    acc + i2
+  | some dsc1 =>
+    let b := core.option.Option.is_some dsc1.pre_hash_oid
+    let i1 ← lift (UScalar.cast_fromBool .U32 b)
+    let acc1 ← acc + i1
+    let i2 := Slice.len dsc1.context
+    let i3 ← lift (UScalar.cast .U32 i2)
+    let acc2 ← acc1 + i3
+    match dsc1.pre_hash_oid with
+    | none =>
+      let i4 := Slice.len message
+      let i5 ← lift (UScalar.cast .U32 i4)
+      acc2 + i5
+    | some oid =>
+      let i4 ← Array.index_usize oid 0#usize
+      let i5 ← lift (UScalar.cast .U32 i4)
+      let acc3 ← acc2 + i5
+      let i6 := Slice.len message
+      let i7 ← lift (UScalar.cast .U32 i6)
+      acc3 + i7
+
+/-- [nested_shared_borrows::nested_option_is_some]:
+    Source: 'tests/src/nested-shared-borrows.rs', lines 140:0-145:1
+    Visibility: public -/
+def nested_option_is_some
+  (c : Option DomainSeparationContext) : Result Bool := do
+  match c with
+  | none => ok false
+  | some dsc => ok (core.option.Option.is_some dsc.pre_hash_oid)
+
+/-- [nested_shared_borrows::test_use_nested_option_context_some]:
+    Source: 'tests/src/nested-shared-borrows.rs', lines 148:0-158:1
+    Visibility: public -/
+def test_use_nested_option_context_some : Result Unit := do
+  let s ←
+    lift (Array.to_slice (Array.make 4#usize [ 4#u8, 5#u8, 6#u8, 7#u8 ]))
+  let s1 ← lift (Array.to_slice (Array.make 3#usize [ 1#u8, 2#u8, 3#u8 ]))
+  let s2 ← lift (Array.to_slice (Array.make 2#usize [ 8#u8, 9#u8 ]))
+  let left_val ←
+    use_nested_option_context (some
+      {
+        context := s,
+        pre_hash_oid := (some (Array.make 2#usize [ 10#u8, 11#u8 ]))
+      }) s1 s2
+  massert (left_val = 20#u32)
+
+/- Unit test for [nested_shared_borrows::test_use_nested_option_context_some] -/
+#guard (test_use_nested_option_context_some).reducesTo ()
+
+/-- [nested_shared_borrows::test_use_nested_option_context_none]:
+    Source: 'tests/src/nested-shared-borrows.rs', lines 161:0-167:1
+    Visibility: public -/
+def test_use_nested_option_context_none : Result Unit := do
+  let s ← lift (Array.to_slice (Array.make 1#usize [ 1#u8 ]))
+  let s1 ← lift (Array.to_slice (Array.make 3#usize [ 2#u8, 3#u8, 4#u8 ]))
+  let left_val ← use_nested_option_context none s s1
+  massert (left_val = 4#u32)
+
+/- Unit test for [nested_shared_borrows::test_use_nested_option_context_none] -/
+#guard (test_use_nested_option_context_none).reducesTo ()
+
+/-- [nested_shared_borrows::test_nested_option_is_some]:
+    Source: 'tests/src/nested-shared-borrows.rs', lines 170:0-184:1
+    Visibility: public -/
+def test_nested_option_is_some : Result Unit := do
+  let s ← lift (Array.to_slice (Array.make 3#usize [ 1#u8, 2#u8, 3#u8 ]))
+  let s1 ← lift (Array.to_slice (Array.make 3#usize [ 1#u8, 2#u8, 3#u8 ]))
+  let b ←
+    nested_option_is_some (some
+      {
+        context := s,
+        pre_hash_oid := (some (Array.make 2#usize [ 4#u8, 5#u8 ]))
+      })
+  massert b
+  let b1 ←
+    nested_option_is_some (some { context := s1, pre_hash_oid := none })
+  massert (¬ b1)
+  let b2 ← nested_option_is_some none
+  massert (¬ b2)
+
+/- Unit test for [nested_shared_borrows::test_nested_option_is_some] -/
+#guard (test_nested_option_is_some).reducesTo ()
+
 end nested_shared_borrows

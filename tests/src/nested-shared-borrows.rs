@@ -102,3 +102,83 @@ pub fn shared_reborrow_from_input_test() {
     let r = shared_reborrow_from_input(&x);
     assert!(*r == 2);
 }
+
+// ============================================================
+// Matching a shared borrow of an `Option` containing borrows
+//
+// This mirrors the shape of libcrux ML-DSA's
+// `derive_message_representative` (ml_dsa_generic.rs): an `if let Some(...)`
+// on a shared borrow of an `Option` of a struct storing a reference, where
+// the arm reads through the nested reference and the state after the `if`
+// is joined with the (implicit) empty else branch.
+// ============================================================
+
+pub struct DomainSeparationContext<'a> {
+    pub context: &'a [u8],
+    pub pre_hash_oid: Option<[u8; 2]>,
+}
+
+/// Match on a shared borrow of an `Option` containing borrows, then join.
+pub fn use_nested_option_context(
+    dsc: &Option<DomainSeparationContext<'_>>,
+    vk_hash: &[u8],
+    message: &[u8],
+) -> u32 {
+    let mut acc = vk_hash.len() as u32;
+    if let Some(dsc) = dsc {
+        acc += dsc.pre_hash_oid.is_some() as u32;
+        acc += dsc.context.len() as u32;
+        if let Some(oid) = &dsc.pre_hash_oid {
+            acc += oid[0] as u32;
+        }
+    }
+    acc + message.len() as u32
+}
+
+/// Match on a shared borrow of an `Option` containing borrows, without a join
+/// (both arms return).
+pub fn nested_option_is_some(c: &Option<DomainSeparationContext<'_>>) -> bool {
+    match c {
+        Some(c) => c.pre_hash_oid.is_some(),
+        None => false,
+    }
+}
+
+#[verify::test]
+pub fn test_use_nested_option_context_some() {
+    let vk_hash = [1u8, 2, 3];
+    let context = [4u8, 5, 6, 7];
+    let message = [8u8, 9];
+    let dsc = Some(DomainSeparationContext {
+        context: &context,
+        pre_hash_oid: Some([10, 11]),
+    });
+    // 3 (vk hash) + 1 (oid present) + 4 (context len) + 10 (oid[0]) + 2 (message)
+    assert_eq!(use_nested_option_context(&dsc, &vk_hash, &message), 20);
+}
+
+#[verify::test]
+pub fn test_use_nested_option_context_none() {
+    let vk_hash = [1u8];
+    let message = [2u8, 3, 4];
+    let dsc: Option<DomainSeparationContext> = None;
+    // 1 (vk hash) + 3 (message)
+    assert_eq!(use_nested_option_context(&dsc, &vk_hash, &message), 4);
+}
+
+#[verify::test]
+pub fn test_nested_option_is_some() {
+    let context = [1u8, 2, 3];
+    let with_oid = Some(DomainSeparationContext {
+        context: &context,
+        pre_hash_oid: Some([4, 5]),
+    });
+    let without_oid = Some(DomainSeparationContext {
+        context: &context,
+        pre_hash_oid: None,
+    });
+    let none: Option<DomainSeparationContext> = None;
+    assert!(nested_option_is_some(&with_oid));
+    assert!(!nested_option_is_some(&without_oid));
+    assert!(!nested_option_is_some(&none));
+}
