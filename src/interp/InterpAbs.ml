@@ -151,14 +151,38 @@ let convert_value_to_abstractions (span : Meta.span) (abs_kind : abs_kind)
     | VAdt { variant_id = _; fields } -> List.iter to_abs fields
     | VBorrow bc -> (
         let _, ref_ty, kind = ty_as_ref v.ty in
-        (if not (ty_no_regions ref_ty) then
-           Printf.eprintf "@@@TO_ABS VBorrow ref_ty has regions: %s : %s\n"
-             (tvalue_to_string ~span:(Some span) ctx v)
-             (ty_to_string ctx v.ty));
-        [%cassert] span (ty_no_regions ref_ty)
-          "Nested borrows are not supported yet";
         match bc with
         | VSharedBorrow (bid, sid) ->
+            (* Check that the referent type contains no *free* regions: only
+               erased (or static) regions are allowed. This is the case, in
+               particular, when the borrowed loan is an abstract shared loan
+               whose symbolic value is typed with erased regions (e.g. an inner
+               loan read from an array of slices, below an input abstraction).
+               A referent with free regions would be owned by another
+               abstraction: still unsupported (the avalue type must only
+               mention regions owned by the new abstraction, and erased
+               regions). *)
+            [%cassert] span (not (ty_has_free_regions ref_ty))
+              "Nested borrows are not supported yet";
+            (* Avalue types must contain no erased regions (only free or static
+               regions - checked by the invariants). For a shared borrow the
+               referent is the loan [bid]: the invariants compare the referent
+               type with the loan's value type up to region erasure, so the
+               inner regions of the referent type are inert here. We replace the
+               erased regions of the referent (e.g. when borrowing an abstract
+               shared loan whose symbolic value is typed with erased regions)
+               with the static region, which any number of abstractions may own
+               at the same time. *)
+            let ref_ty =
+              let visitor =
+                object
+                  inherit [_] map_ty
+
+                  method! visit_RErased _ = RStatic
+                end
+              in
+              visitor#visit_ty () ref_ty
+            in
             (* Push a region abstraction for this borrow *)
             let rid = ctx.fresh_region_id () in
             let ty = TRef (RVar (Free rid), ref_ty, kind) in
@@ -168,7 +192,10 @@ let convert_value_to_abstractions (span : Meta.span) (abs_kind : abs_kind)
             let ev_in = Some (mk_etuple ~borrow_proj:false []) in
             push_abs (RVar (Free rid)) [ value ] ev_out ev_in
         | VMutBorrow (bid, bv) ->
-            (* We don't support nested borrows for now *)
+            (* We don't support nested borrows for now: mutable borrows of
+               values containing borrows keep the existing (rejected) path *)
+            [%cassert] span (ty_no_regions ref_ty)
+              "Nested borrows are not supported yet";
             [%cassert] span
               (not (value_has_borrows (Some span) ctx bv.value))
               "Nested borrows are not supported yet";

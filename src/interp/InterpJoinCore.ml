@@ -779,6 +779,11 @@ let tavalue_add_marker (span : Meta.span) (ctx : eval_ctx) (pm : proj_marker)
         | ASharedLoan (pm0, bids, av, child) ->
             [%sanity_check] span (pm0 = PNone);
             super#visit_aloan_content env (ASharedLoan (pm, bids, av, child))
+        | AIgnoredSharedLoan child ->
+            (* Ignored shared loans whose shared value contains borrows are
+               kept as atoms (they reference loans owned by other
+               abstractions): no marker to add, keep as is. *)
+            AIgnoredSharedLoan child
         | _ ->
             [%craise] span
               ("(Internal error: please file an issue (unexpected value: "
@@ -793,6 +798,12 @@ let tavalue_add_marker (span : Meta.span) (ctx : eval_ctx) (pm : proj_marker)
         | ASharedBorrow (pm0, bid, sid) ->
             [%sanity_check] span (pm0 = PNone);
             super#visit_aborrow_content env (ASharedBorrow (pm, bid, sid))
+        | AProjSharedBorrow asb ->
+            (* Projected shared borrows reference loans owned by other
+               abstractions (nested borrows below a shared borrow): keep them
+               as they are - they carry no projection marker, and the values
+               are matched later, when merging the marked abstractions. *)
+            AProjSharedBorrow asb
         | _ -> [%internal_error] span
     end
   in
