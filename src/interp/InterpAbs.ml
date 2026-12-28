@@ -135,6 +135,10 @@ let convert_value_to_abstractions (span : Meta.span) (abs_kind : abs_kind)
     | VSymbolic _ ->
         (* Check that there are no borrows in the symbolic value (otherwise it
            can't be an input value and we're in a case of nested borrows) *)
+        (if not (ty_no_regions v.ty) then begin
+           Printf.eprintf "@@@TO_ABS VSymbolic with regions: %s\n"
+             (tvalue_to_string ~span:(Some span) ctx v)
+         end);
         [%cassert] span (ty_no_regions v.ty)
           "Nested borrows are not supported yet";
         ([], { value = EValue (ctx.env, v); ty = v.ty })
@@ -147,6 +151,10 @@ let convert_value_to_abstractions (span : Meta.span) (abs_kind : abs_kind)
     | VAdt { variant_id = _; fields } -> List.iter to_abs fields
     | VBorrow bc -> (
         let _, ref_ty, kind = ty_as_ref v.ty in
+        (if not (ty_no_regions ref_ty) then
+           Printf.eprintf "@@@TO_ABS VBorrow ref_ty has regions: %s : %s\n"
+             (tvalue_to_string ~span:(Some span) ctx v)
+             (ty_to_string ctx v.ty));
         [%cassert] span (ty_no_regions ref_ty)
           "Nested borrows are not supported yet";
         match bc with
