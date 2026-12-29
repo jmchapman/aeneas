@@ -317,9 +317,12 @@ let eval_loop_symbolic_synthesize_loop_body (config : config) (span : span)
           ^ "\n\n-tgt ctx (ctx at continue):\n"
           ^ eval_ctx_to_string ~span:(Some span) ctx];
 
+        (* Replay the back-edge cleanup used to compute the fixed point. *)
+        let ctx, cc = end_loop_temporaries config span fp_ctx ctx in
         let (_ctx, tgt_ctx, input_values, input_abs), cc =
-          match_ctx_with_target config span WithCont fixed_aids fixed_dids
-            fp_input_abs fp_input_svalues fp_ctx ~recoverable:false ctx
+          comp cc
+            (match_ctx_with_target config span WithCont fixed_aids fixed_dids
+               fp_input_abs fp_input_svalues fp_ctx ~recoverable:false ctx)
         in
         let input_values = reorder_input_values input_values fp_input_svalues in
         let input_abs = reorder_input_abs input_abs fp_input_abs in

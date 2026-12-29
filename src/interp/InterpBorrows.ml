@@ -2018,15 +2018,13 @@ let destructure_abs (span : Meta.span) (abs_kind : abs_kind) ~(can_end : bool)
         | AEndedIgnoredMutLoan
             { child = child_av; given_back = _; given_back_meta = _ }
         | AIgnoredSharedLoan child_av ->
-            (* Nested borrows: if the child contains borrows we can't
-               decompose it - keep the ignored shared loan as one atom *)
-            if
-              ty_has_borrows (Some span) ctx.type_ctx.type_infos child_av.ty
-            then push av
-            else begin
-              (* Simply explore the child *)
-              list_avalues 0 push_fail child_av
-            end)
+            (* We don't support nested borrows for now *)
+            [%cassert] span
+              (not
+                 (ty_has_borrows (Some span) ctx.type_ctx.type_infos child_av.ty))
+              "Nested borrows are not supported yet";
+            (* Simply explore the child *)
+            list_avalues 0 push_fail child_av)
     | ABorrow bc -> (
         (* Sanity check - rem.: may be redundant with [push_fail] *)
         [%sanity_check] span (allow_borrows > 0);
@@ -2058,10 +2056,11 @@ let destructure_abs (span : Meta.span) (abs_kind : abs_kind) ~(can_end : bool)
             list_avalues allow_borrows push_avalue child_av;
             list_avalues allow_borrows push_avalue given_back
         | AProjSharedBorrow asb ->
-            (* Nested borrows: an empty projection list is the regular shared
-               borrow case (nothing to do); otherwise we can't decompose the
-               projected shared borrow - keep it as one atom *)
-            if asb = [] then () else push av
+            (* We don't support nested borrows *)
+            [%cassert] span (asb = [])
+              "Found a case of unsupported nested borrows";
+            (* Nothing specific to do *)
+            ()
         | AEndedMutBorrow _ | AEndedSharedBorrow ->
             (* If we get there it means the abstraction ended: it should not
                be in the context anymore (if we end *one* borrow in an abstraction,
@@ -2288,14 +2287,19 @@ let abs_mut_borrows_loans_in_fixed span (ctx : eval_ctx)
   in
 
   let visit_borrows =
-    object
+    object (self)
       inherit [_] iter_eval_ctx as super
 
-      method! visit_borrow_content _ _ =
-        (* We can get there through shared loans: let's just ignore it for now
-           (this function should be used to explore abstractions which don't
-           have remaining loans - see its use below) *)
-        [%internal_error] span
+      method! visit_AEndedSharedLoan env sv child =
+        (* The shared value survives the end of the outer loan and may
+           still contain shared borrows. Visit the child as usual. *)
+        self#visit_tvalue true sv;
+        self#visit_tavalue env child
+
+      method! visit_borrow_content in_ended_shared bc =
+        match bc with
+        | VSharedBorrow _ when in_ended_shared -> ()
+        | _ -> [%internal_error] span
 
       method! visit_aborrow_content env lc =
         super#visit_aborrow_content env lc;
@@ -2326,7 +2330,7 @@ let abs_mut_borrows_loans_in_fixed span (ctx : eval_ctx)
     end
   in
   try
-    visit_borrows#visit_abs () abs;
+    visit_borrows#visit_abs false abs;
     false
   with Found -> true
 

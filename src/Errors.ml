@@ -118,11 +118,6 @@ let add_loc (file : string) (line : int) (x : string -> int -> 'a) : 'a =
 
 let craise_opt_span (file : string) (line : int) (span : Meta.span option)
     (msg : string) =
-  (match Sys.getenv_opt "AENEAS_DEBUG_RAISE" with
-  | Some _ ->
-      Printf.eprintf "@@@CRAISE: %s\n" msg;
-      Printexc.print_raw_backtrace stderr (Printexc.get_callstack 40)
-  | None -> ());
   if !Config.fail_hard then (
     let msg = format_error_message_with_file_line file line span msg in
     log#serror (msg ^ "\n");

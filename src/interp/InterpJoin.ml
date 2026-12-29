@@ -1157,6 +1157,29 @@ let destructure_new_abs (span : Meta.span) (old_abs_ids : AbsId.Set.t)
   Invariants.check_invariants span ctx;
   ctx
 
+(** The join of bottom with a shared borrow is bottom. End the concrete
+    borrow before simplifying the continue context, so a temporary such as
+    the [&&T] returned by indexing an array of references does not keep
+    the call's nested shared loans alive across the back edge. Only end
+    this instance, leaving other aliases to the same loan intact. *)
+let end_loop_temporaries (config : config) (span : Meta.span)
+    (entry : eval_ctx) : cm_fun =
+ fun ctx ->
+  let borrows =
+    List.fold_left
+      (fun bids elem ->
+        match elem with
+        | EBinding
+            (BVar local,
+             { value = VBorrow (VSharedBorrow (bid, sid));
+               ty = TRef (_, TRef (_, _, RShared), RShared) })
+          when (ctx_lookup_var_value span entry local.index).value = VBottom ->
+            UniqueBorrowIdSet.add (UShared (bid, sid)) bids
+        | _ -> bids)
+      UniqueBorrowIdSet.empty ctx.env
+  in
+  end_borrows config span borrows ctx
+
 let loop_join_origin_with_continue_ctxs (config : config) (span : Meta.span)
     (loop_id : LoopId.id) (ctx0 : eval_ctx) (ctxl : eval_ctx list) :
     (eval_ctx * eval_ctx list) * eval_ctx =
@@ -1168,6 +1191,7 @@ let loop_join_origin_with_continue_ctxs (config : config) (span : Meta.span)
 
     (* Simplify the dummy values, by removing as many as we can -
        we ignore the synthesis continuation, as we are only computing a fixed point *)
+    let ctx, _ = end_loop_temporaries config span ctx0 ctx in
     let ctx, _ = simplify_dummy_values_useless_abs config span ctx in
     [%ltrace
       "simplify: after simplify_dummy_values_useless_abs:\n"

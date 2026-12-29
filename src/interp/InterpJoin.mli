@@ -140,6 +140,10 @@ val join_ctxs_list :
   eval_ctx list ->
   eval_ctx list * eval_ctx
 
+(** End the individual nested shared borrows in locals which are bottom
+    at the loop head. Used on continue edges during join and synthesis. *)
+val end_loop_temporaries : config -> Meta.span -> eval_ctx -> Cps.cm_fun
+
 (** Join the context at the entry of the loop with the contexts upon reentry
     (upon reaching the [Continue] statement. The goal is to compute a fixed
     point for the loop entry, which is why **we do not output any continuation
