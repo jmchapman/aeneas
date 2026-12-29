@@ -739,8 +739,14 @@ let end_aproj_borrows (span : Meta.span) (ended_regions : region_set)
       EProjBorrows
         { proj = { sv_id; proj_ty }; loans = (consumed, loan) :: aproj.loans }
   in
+  (* Only a mutable borrow can give back a changed value containing new
+     loans. Ending a shared-only projection must leave sibling projectors
+     on the same symbolic value alone. *)
+  let include_outlive =
+    ty_has_mut_borrows ctx.type_ctx.type_infos proj.proj_ty
+  in
   update_intersecting_aproj_borrows span ~fail_if_unchanged:true
-    ~include_owned:true ~include_outlive:true ~update_shared:None ~update_mut
+    ~include_owned:true ~include_outlive ~update_shared:None ~update_mut
     ~update_emut ended_regions proj ctx
 
 (** Give back a *modified* symbolic value. *)
@@ -820,9 +826,12 @@ let give_back_symbolic_value (_config : config) (span : Meta.span)
       in
       EProjLoans { aproj with borrows = (consumed, borrow) :: aproj.borrows }
   in
+  (* Mirror [end_aproj_borrows] on the loan side. *)
+  let include_outlive =
+    ty_has_mut_borrows ctx.type_ctx.type_infos proj.proj_ty
+  in
   update_intersecting_aproj_loans span ~fail_if_unchanged:true
-    ~include_owned:true ~include_outlive:true ended_regions proj subst esubst
-    ctx
+    ~include_owned:true ~include_outlive ended_regions proj subst esubst ctx
 
 (** Convert an {!type:avalue} to a {!type:value}.
 
