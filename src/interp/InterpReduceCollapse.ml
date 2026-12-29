@@ -1323,15 +1323,24 @@ let merge_into_first_abstraction (span : Meta.span) (abs_kind : abs_kind)
   InterpAbs.merge_into_first_abstraction span abs_kind ~can_end ~with_abs_conts
     (Some merge_funs) ctx aid0 aid1
 
-(** Check whether a non-frozen region abstraction contains a shared loan whose
-    shared value contains concrete borrows.
+(** Check whether a region abstraction which the collapse may modify contains
+    a shared loan whose shared value contains concrete borrows.
 
-    The collapse doesn't support this case: when computing the maps from
-    abstractions to borrows/loans (see
-    {!InterpMatchCtxs.compute_abs_borrows_loans_maps}) we can't register such
-    borrows. We use this function to fail early with a recoverable error in
-    {!collapse_ctx}. *)
-let ctx_has_borrows_in_shared_loans_of_non_frozen_abs (ctx : eval_ctx) : bool =
+    The collapse doesn't support this case: merging/splitting such avalues
+    (see {!InterpAbs.tavalue_split_marker} and the
+    {!merge_duplicates_funcs.merge_ashared_loans} implementations) is not
+    implemented. We use this function to fail early with a recoverable error in
+    {!collapse_ctx}.
+
+    Only the abstractions which the collapse may actually modify need to be
+    checked: the collapse is marker-driven ({!reduce_ctx_with_markers} and
+    {!collapse_ctx_collapse} only merge abstractions holding marked avalues,
+    and {!collapse_ctx_aux} protects the frozen and marker-less abstractions
+    through [fixed_aids]). A shared loan with borrows in its shared value
+    inside a *marker-less* abstraction is therefore never split nor merged -
+    it stays in the context exactly as it is - and rejecting the whole collapse
+    because of it is over-conservative. *)
+let ctx_has_borrows_in_shared_loans_of_modifiable_abs (ctx : eval_ctx) : bool =
   let frozen = ctx_get_frozen_abs_set ctx in
   let has_borrows =
     object
@@ -1353,8 +1362,9 @@ let ctx_has_borrows_in_shared_loans_of_non_frozen_abs (ctx : eval_ctx) : bool =
   try
     env_iter_abs
       (fun abs ->
-        if not (AbsId.Set.mem abs.abs_id frozen) then
-          List.iter (visitor#visit_tavalue ()) abs.avalues)
+        if
+          not (AbsId.Set.mem abs.abs_id frozen) && abs_has_markers abs
+        then List.iter (visitor#visit_tavalue ()) abs.avalues)
       ctx.env;
     false
   with Found -> true
@@ -1371,7 +1381,7 @@ let collapse_ctx config (span : Meta.span)
      error is recoverable (if it is allowed, the caller can then decide not to
      join, for instance by duplicating the code after a branching). *)
   [%cassert_recover] recoverable span
-    (not (ctx_has_borrows_in_shared_loans_of_non_frozen_abs ctx))
+    (not (ctx_has_borrows_in_shared_loans_of_modifiable_abs ctx))
     "Joining region abstractions containing shared loans whose shared value \
      contains borrows is not supported yet";
   let merge_funs =
