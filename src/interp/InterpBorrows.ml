@@ -919,6 +919,43 @@ let check_borrow_disappeared (span : Meta.span) (fun_name : string)
               ^ eval_ctx_to_string ~span:(Some span) ctx));
           [%internal_error] span)
 
+(** Retire symbolic reborrows after all concrete borrows at this level
+    have ended. They have no borrow id to pass to [update_aborrow]. A
+    projection may also occur in another abstraction or at a different
+    level of this one, so never remove it by symbolic id. As in
+    [iter_abs_with_levels], only a given-back avalue increases the level. *)
+let end_shared_projections (span : Meta.span) (level : int) (abs : abs) : abs =
+  let visitor =
+    object (self)
+      inherit [_] map_tavalue as super
+
+      method! visit_aended_mut_loan lvl lc =
+        let child = self#visit_tavalue lvl lc.child in
+        let given_back = self#visit_tavalue (lvl + 1) lc.given_back in
+        { lc with child; given_back }
+
+      method! visit_aended_ignored_mut_loan lvl lc =
+        let child = self#visit_tavalue lvl lc.child in
+        let given_back = self#visit_tavalue (lvl + 1) lc.given_back in
+        { lc with child; given_back }
+
+      method! visit_aended_ignored_mut_borrow lvl bc =
+        let child = self#visit_tavalue lvl bc.child in
+        let given_back = self#visit_tavalue (lvl + 1) bc.given_back in
+        { bc with child; given_back }
+
+      method! visit_AProjSharedBorrow lvl asb =
+        if lvl = level then (
+          [%sanity_check] span
+            (List.for_all
+               (function AsbProjReborrows _ -> true | AsbBorrow _ -> false)
+               asb);
+          AProjSharedBorrow [])
+        else super#visit_AProjSharedBorrow lvl asb
+    end
+  in
+  { abs with avalues = List.map (visitor#visit_tavalue 0) abs.avalues }
+
 (** End a borrow identified by its borrow id in a context.
 
     This function **preserves invariants** provided [allowed_abs] is [None]: if
@@ -1377,6 +1414,7 @@ and end_abs_borrows (config : config) (span : Meta.span) ~(snapshots : bool)
      exactly that.
   *)
   let check_level level' = level' = level in
+  let has_shared_projs = ref false in
   let visitor =
     object
       inherit [_] iter_abs_with_levels as super
@@ -1392,17 +1430,12 @@ and end_abs_borrows (config : config) (span : Meta.span) ~(snapshots : bool)
             (* Raise an exception *)
             if check_level level then raise (FoundABorrowContent bc)
         | AProjSharedBorrow asb ->
-            (* Raise an exception only if the asb contains borrows *)
-            if
-              check_level level
-              && List.exists
-                   (fun x ->
-                     match x with
-                     | AsbBorrow _ -> true
-                     | _ -> false)
-                   asb
-            then raise (FoundABorrowContent bc)
-            else ()
+            if check_level level then
+              List.iter
+                (function
+                  | AsbBorrow _ -> raise (FoundABorrowContent bc)
+                  | AsbProjReborrows _ -> has_shared_projs := true)
+                asb
         | AEndedMutBorrow _
         | AIgnoredMutBorrow _
         | AEndedIgnoredMutBorrow _
@@ -1431,7 +1464,12 @@ and end_abs_borrows (config : config) (span : Meta.span) ~(snapshots : bool)
   try
     (* Explore the abstraction, looking for borrows *)
     visitor#visit_abs 0 abs;
-    (* No borrows: nothing to update *)
+    (* Only symbolic shared projections can remain at this level. *)
+    let ctx =
+      if !has_shared_projs then
+        fst (ctx_subst_abs span ctx abs_id (end_shared_projections span level abs))
+      else ctx
+    in
     (* Last sanity check: the region abstraction doesn't contain borrows in its *expression* *)
     [%sanity_check] span (not (abs_has_non_ended_eborrows abs level));
     (ctx, fun e -> e)
