@@ -2402,6 +2402,94 @@ let fix_anon_const_initializers (crate : crate) (f : fun_decl) : fun_decl =
     }
   else f
 
+(** The external Scope token has no borrowable payload. Both of its parameters
+    are invariant phantom markers. Keep the lifetime on the reference to the
+    token, the captured data, and the caller's outlives predicates. Projecting
+    loans into the token itself is meaningless. This representation only applies
+    to the standard library model. *)
+let model_scope_token (crate : crate) : crate =
+  let is_scope =
+    ExtractName.match_name crate
+      (NameMatcher.parse_pattern "std::thread::scoped::Scope")
+  in
+  let ids =
+    TypeDecls.fold
+      (fun id (decl : type_decl) ids ->
+        match decl.kind with
+        | Opaque
+          when (not decl.item_meta.is_local)
+               && is_scope decl.item_meta.name
+               && List.length decl.generics.regions = 2
+               && decl.generics.types = []
+               && decl.generics.const_generics = []
+               && decl.generics.trait_clauses = []
+               && List.for_all
+                    (fun (p : outlives_pred region_binder) ->
+                      match p.binder_value with
+                      | RVar (Free _), RVar (Free _) -> true
+                      | _ -> false)
+                    decl.generics.outlives
+               && decl.generics.trait_type_constraints = [] ->
+            TypeDeclId.TreeSet.add id ids
+        | _ -> ids)
+      crate.type_decls TypeDeclId.TreeSet.empty
+  in
+  if TypeDeclId.TreeSet.is_empty ids then crate
+  else
+    (* Check the original signatures before changing the type representation.
+     Only the opaque library function introducing the locally bound scope
+     may rely on the model to discharge its higher-ranked callback bound. *)
+    let is_boundary =
+      ExtractName.match_name crate
+        (NameMatcher.parse_pattern "std::thread::scoped::scope")
+    in
+    (* The normal analysis will check unaffected signatures. An unrelated
+       error must not disable this model for the rest of the crate. *)
+    let mentions_scope (f : fun_decl) =
+      let found = ref false in
+      let scan =
+        object
+          inherit [_] iter_crate as super
+
+          method! visit_type_decl_ref env (r : type_decl_ref) =
+            if TypeDeclId.TreeSet.mem r.id ids then found := true
+            else super#visit_type_decl_ref env r
+        end
+      in
+      scan#visit_fun_sig () f.signature;
+      scan#visit_generic_params () f.generics;
+      !found
+    in
+    let check_original _ (f : fun_decl) =
+      match f.body with
+      | OpaqueBody
+        when (not f.item_meta.is_local) && is_boundary f.item_meta.name -> ()
+      | _ when mentions_scope f ->
+          TypesAnalysis.check_fun_decl_no_bound_free_implied_bounds
+            crate.type_decls f
+      | _ -> ()
+    in
+    let visitor =
+      object
+        inherit [_] map_crate as super
+
+        method! visit_type_decl env (d : type_decl) =
+          if TypeDeclId.TreeSet.mem d.def_id ids then
+            { d with generics = empty_generic_params }
+          else super#visit_type_decl env d
+
+        method! visit_type_decl_ref env (r : type_decl_ref) =
+          if TypeDeclId.TreeSet.mem r.id ids then
+            { r with generics = empty_generic_args }
+          else super#visit_type_decl_ref env r
+      end
+    in
+    (* On a diagnostic, keep the original crate for ordinary error recovery.
+       check_fun_decl_no_bound_free_implied_bounds already registered the error. *)
+    match FunDecls.iter check_original crate.fun_decls with
+    | () -> visitor#visit_crate () crate
+    | exception CFailure _ -> crate
+
 let apply_passes (crate : crate) : crate =
   (* Passes that apply to the whole crate *)
   let crate = update_array_default crate in
@@ -2470,6 +2558,9 @@ let apply_passes (crate : crate) : crate =
   let crate = filter_type_aliases crate in
   let crate = remove_vtables crate in
   let crate = rename_type_vars crate in
+  let crate =
+    if !Config.model_thread_scope then model_scope_token crate else crate
+  in
   let crate = simplify_trait_calls crate in
   [%ltrace "After pre-passes:\n" ^ Print.crate_to_string crate ^ "\n"];
   crate

@@ -97,6 +97,10 @@ let print_unknown_externals = ref false
     but very efficient to catch mistakes early. *)
 let sanity_checks = ref false
 
+(** Experimental Lean translation of the opaque standard library Scope as a
+    token. Requires external semantics for scope and spawn. *)
+let model_thread_scope = ref false
+
 (** Expand all symbolic values containing borrows upon introduction - allows to
     use restrict ourselves to a simpler model for the projectors over symbolic
     values. The interpreter fails if doing this requires to do a branching

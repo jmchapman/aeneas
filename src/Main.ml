@@ -130,6 +130,10 @@ let () =
         Arg.Set split_files,
         " Split the definitions between different files for types, functions, \
          etc." );
+      ( "-model-thread-scope",
+        Arg.Set model_thread_scope,
+        " Model the standard library Scope as a token (Lean only). Thread \
+         operations require external models." );
       ( "-checks",
         Arg.Set sanity_checks,
         " Activate extensive sanity checks (warning: causes a ~100 times slow \
@@ -509,6 +513,10 @@ let () =
     | None ->
         check !borrow_check "Missing `-backend` or `-borrow-check` argument"
   in
+
+  check
+    ((not !model_thread_scope) || !opt_backend = Some Lean)
+    "Argument `-model-thread-scope` requires `-backend lean`";
 
   (* Set some options depending on the backend *)
   let _ =
