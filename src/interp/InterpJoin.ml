@@ -1157,23 +1157,34 @@ let destructure_new_abs (span : Meta.span) (old_abs_ids : AbsId.Set.t)
   Invariants.check_invariants span ctx;
   ctx
 
-(** The join of bottom with a shared borrow is bottom. End the concrete
-    borrow before simplifying the continue context, so a temporary such as
-    the [&&T] returned by indexing an array of references does not keep
-    the call's nested shared loans alive across the back edge. Only end
-    this instance, leaving other aliases to the same loan intact. *)
-let end_loop_temporaries (config : config) (span : Meta.span)
-    (entry : eval_ctx) : cm_fun =
+(** The join of bottom with a shared borrow is bottom. An index call
+    can leave a temporary [&&T] or a subsequent reborrow [&T] in a local
+    across the back edge. End just that instance before simplification,
+    so the call can end if there are no other aliases. *)
+let end_loop_temporaries (config : config) (span : Meta.span) (entry : eval_ctx) :
+    cm_fun =
  fun ctx ->
+  let from_fresh_call bid =
+    let open InterpBorrowsCore in
+    match ctx_lookup_loan span ek_all bid ctx with
+    | AbsId aid, Abstract (ASharedLoan (PNone, _, _, _))
+      when Option.is_none (ctx_lookup_abs_opt entry aid) -> (
+        match (ctx_lookup_abs ctx aid).kind with
+        | FunCall _ -> true
+        | _ -> false)
+    | _ -> false
+  in
   let borrows =
     List.fold_left
       (fun bids elem ->
         match elem with
         | EBinding
-            (BVar local,
-             { value = VBorrow (VSharedBorrow (bid, sid));
-               ty = TRef (_, TRef (_, _, RShared), RShared) })
-          when (ctx_lookup_var_value span entry local.index).value = VBottom ->
+            ( BVar { index; name = None; _ },
+              { value = VBorrow (VSharedBorrow (bid, sid)); ty } )
+          when (ctx_lookup_var_value span entry index).value = VBottom
+               && from_fresh_call bid ->
+            [%sanity_check] span
+              (ty = (ctx_lookup_var_value span entry index).ty);
             UniqueBorrowIdSet.add (UShared (bid, sid)) bids
         | _ -> bids)
       UniqueBorrowIdSet.empty ctx.env

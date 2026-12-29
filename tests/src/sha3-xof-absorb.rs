@@ -1,5 +1,5 @@
-//@ [lean] known-failure
 //@ [!lean] skip
+//! Regression test for loop joins with temporary shared borrows.
 //! Minimal repro of the buffered-XOF `absorb` pattern from libcrux-sha3
 //! (`KeccakXofState::absorb`, crates/algorithms/sha3/src/generic_keccak/xof.rs
 //! in libcrux at 5669b5db): a mutable borrow of

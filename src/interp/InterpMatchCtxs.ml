@@ -581,6 +581,15 @@ module MakeMatcher (M : PrimMatcher) : Matcher = struct
             [%ldebug "mut loans: matched children values"];
             M.match_amut_loans match_rec ctx0 ctx1 v0.ty pm0 id0 av0 v1.ty pm1
               id1 av1 ty av
+        | ( AIgnoredSharedLoan
+              ({ value = ALoan (ASharedLoan (PNone, _, _, _)); _ } as child0),
+            AIgnoredSharedLoan child1 )
+          when equal_tavalue v0 v1 ->
+            (* A call before the loop may own an unchanged inner shared
+               loan under an ignored outer one. Still match the child
+               to check the id maps and record its symbolic value. *)
+            let child = match_arec child0 child1 in
+            { value = ALoan (AIgnoredSharedLoan child); ty }
         | AIgnoredMutLoan _, AIgnoredMutLoan _
         | AIgnoredSharedLoan _, AIgnoredSharedLoan _ ->
             (* Those should have been filtered when destructuring the abstractions -

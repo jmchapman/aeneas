@@ -140,8 +140,9 @@ val join_ctxs_list :
   eval_ctx list ->
   eval_ctx list * eval_ctx
 
-(** End the individual nested shared borrows in locals which are bottom
-    at the loop head. Used on continue edges during join and synthesis. *)
+(** End shared borrow instances returned by fresh calls in temporary
+    locals that are bottom at the loop head. Used on continue edges during
+    join and synthesis. *)
 val end_loop_temporaries : config -> Meta.span -> eval_ctx -> Cps.cm_fun
 
 (** Join the context at the entry of the loop with the contexts upon reentry
