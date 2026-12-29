@@ -1509,7 +1509,8 @@ let match_ctx_with_target (config : config) (span : Meta.span)
 
   (* Apply the sequence of merges to the projected context *)
   let joined_ctx =
-    collapse_ctx_no_markers_following_sequence span merge_seq static_aids
+    collapse_ctx_no_markers_following_sequence span
+      ~unprojected:joined_ctx_not_projected merge_seq static_aids
       add_borrows_seq ~with_abs_conts:true fresh_abs_kind joined_ctx
   in
   [%ltrace

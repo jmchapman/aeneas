@@ -1447,7 +1447,7 @@ let add_shared_borrows (span : Meta.span)
   !ctx
 
 (** Collapse a context following a sequence *)
-let collapse_ctx_following_sequence (span : Meta.span)
+let collapse_ctx_following_sequence (span : Meta.span) ~(unprojected : eval_ctx)
     (sequence : (abs_id * abs_id * abs_id) list) (static_aids : AbsId.Set.t)
     (shared_borrows_seq :
       (abs_id * int * proj_marker * borrow_or_proj * ty) list)
@@ -1528,7 +1528,33 @@ let collapse_ctx_following_sequence (span : Meta.span)
             | _ -> ())
         | None -> ())
     sequence;
+  (* Projection can erase one side of a merge, including its parent
+     links. Replay those dependencies between surviving abstractions
+     using their final ids, e.g. for an iterator over references. *)
   let ctx = !ctx in
+  let live = ctx_get_abs_ids ctx in
+  let parents =
+    AbsId.Map.fold
+      (fun id (abs : abs) acc ->
+        if AbsId.Set.is_empty abs.parents || not (AbsId.Map.mem id !nabs_map)
+        then acc
+        else
+          let parents =
+            AbsId.Set.map get_id abs.parents |> AbsId.Set.inter live
+          in
+          let aid = get_id id in
+          [%sanity_check] span (not (AbsId.Set.mem aid parents));
+          AbsId.Map.add aid parents acc)
+      (ctx_get_abs unprojected) AbsId.Map.empty
+  in
+  let ctx =
+    ctx_map_abs
+      (fun abs ->
+        match AbsId.Map.find_opt abs.abs_id parents with
+        | None -> abs
+        | Some ps -> { abs with parents = AbsId.Set.union ps abs.parents })
+      ctx
+  in
   [%ldebug "ctx after applying the merge sequence:\n" ^ eval_ctx_to_string ctx];
 
   let fixed_aids = compute_fixed_abs_ids ctx0 ctx in
@@ -1551,12 +1577,13 @@ let collapse_ctx_following_sequence (span : Meta.span)
   ctx
 
 let collapse_ctx_no_markers_following_sequence (span : Meta.span)
-    (sequence : (abs_id * abs_id * abs_id) list) (static_aids : AbsId.Set.t)
+    ~(unprojected : eval_ctx) (sequence : (abs_id * abs_id * abs_id) list)
+    (static_aids : AbsId.Set.t)
     (shared_borrows_seq :
       (abs_id * int * proj_marker * borrow_or_proj * ty) list)
     (fresh_abs_kind : abs_kind) ~(with_abs_conts : bool) (ctx : eval_ctx) :
     eval_ctx =
   try
-    collapse_ctx_following_sequence span ~with_abs_conts sequence static_aids
-      shared_borrows_seq fresh_abs_kind ctx
+    collapse_ctx_following_sequence span ~unprojected ~with_abs_conts sequence
+      static_aids shared_borrows_seq fresh_abs_kind ctx
   with ValueMatchFailure _ -> [%internal_error] span

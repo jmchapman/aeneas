@@ -110,6 +110,10 @@ val collapse_ctx :
     was computed by, e.g., [collapse_ctx], one should reverse the sequence
     before calling [collapse_ctx_no_markers_following_sequence].
 
+    [unprojected] is the collapsed context before projection. It provides the
+    parent dependencies of merged abstractions when one of the inputs is absent
+    in the projected environment.
+
     [static_aids]: the identifiers of the abstractions resulting from the merges
     of the sequence which (eventually) end up in an abstraction owning the
     static region. We need this information because merging an abstraction
@@ -123,6 +127,7 @@ val collapse_ctx :
     region abstraction). *)
 val collapse_ctx_no_markers_following_sequence :
   Meta.span ->
+  unprojected:eval_ctx ->
   (abs_id * abs_id * abs_id) list ->
   AbsId.Set.t ->
   (abs_id * int * proj_marker * borrow_or_proj * ty) list ->

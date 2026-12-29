@@ -2006,6 +2006,10 @@ let destructure_abs (span : Meta.span) (abs_kind : abs_kind) ~(can_end : bool)
             [%sanity_check] span (opt_bid = None);
             (* Simply explore the child *)
             list_avalues 0 push_fail child_av
+        | AEndedSharedLoan ({ value = VBottom; _ }, child_av)
+          when is_aignored child_av.value ->
+            (* Both the loan and its saved reference have ended. *)
+            ()
         | AEndedSharedLoan (sv, child_av) ->
             (* We don't support nested borrows for now *)
             [%cassert] span
@@ -2022,6 +2026,15 @@ let destructure_abs (span : Meta.span) (abs_kind : abs_kind) ~(can_end : bool)
             (* Push the avalues introduced because we decomposed the inner loans
                in the shared value - see the ASharedLoan case *)
             List.iter push avl
+        | AIgnoredSharedLoan
+            ({ value = ALoan (ASharedLoan (PNone, _, _, inner)); _ } as child_av)
+          when is_aignored inner.value
+               && not
+                    (ty_has_borrows (Some span) ctx.type_ctx.type_infos inner.ty)
+          ->
+            (* A separate region owns the inner shared loan of [&&T].
+               Preserve it when stripping the ignored outer projection. *)
+            list_avalues allow_borrows push child_av
         | AEndedMutLoan
             { child = child_av; given_back = _; given_back_meta = _ }
         | AEndedIgnoredMutLoan
@@ -2518,6 +2531,19 @@ let rec simplify_dummy_values_useless_abs_aux (config : config)
                   | _ -> super#visit_VLoan () lc
                 end
               | _ -> super#visit_VLoan () lc
+
+            method! visit_AEndedSharedLoan () sv child =
+              (* For a temporary of type &&T, the outer loan can end
+                 while the iterator stays live. End the saved shared
+                 borrow instance, leaving any other aliases intact. *)
+              match sv.value with
+              | VBorrow (VSharedBorrow (bid, sid))
+                when is_aignored child.value
+                     && (not
+                           (ty_has_mut_borrows ctx.type_ctx.type_infos child.ty))
+                     && loan_id_not_in_fixed_abs bid ->
+                  raise (FoundBorrowId (UShared (bid, sid)))
+              | _ -> super#visit_AEndedSharedLoan () sv child
 
             method! visit_ASharedLoan () pm l sv child =
               [%sanity_check] span (pm = PNone);

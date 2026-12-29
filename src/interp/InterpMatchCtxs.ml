@@ -549,8 +549,19 @@ module MakeMatcher (M : PrimMatcher) : Matcher = struct
             [%ldebug "shared loans"];
             let sv = match_rec sv0 sv1 in
             let av = match_arec av0 av1 in
+            (* An unchanged shared loan may store a symbolic slice of
+               references. The recursive match above still registers its
+               symbolic value and checks the child. *)
+            let unchanged_shared_symbolic () =
+              match sv.value with
+              | VSymbolic v ->
+                  pm0 = PNone && equal_tavalue v0 v1
+                  && not (ty_has_mut_borrows ctx0.type_ctx.type_infos v.sv_ty)
+              | _ -> false
+            in
             [%sanity_check_recover] M.recover M.span
-              (not (value_has_borrows sv.value));
+              ((not (value_has_borrows sv.value))
+              || unchanged_shared_symbolic ());
             M.match_ashared_loans match_rec ctx0 ctx1 v0.ty pm0 id0 sv0 av0
               v1.ty pm1 id1 sv1 av1 ty sv av
         | AMutLoan (pm0, id0, av0), AMutLoan (pm1, id1, av1) ->

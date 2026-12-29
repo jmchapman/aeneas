@@ -2315,10 +2315,25 @@ let merge_into_first_abstraction (span : Meta.span) (abs_kind : abs_kind)
   in
   Invariants.opt_type_check_abs span ctx nabs;
 
-  (* Update the environment: replace the abstraction 0 with the result of the merge,
-     remove the abstraction 1 *)
-  let ctx = fst (ctx_subst_abs span ctx abs_id0 nabs) in
-  let ctx = fst (ctx_remove_abs span ctx abs_id1) in
+  (* Children of either input depend on the merged abstraction. The
+     environment can have been reordered during a loop join, so a child
+     may appear on either side of its parent in the current frame. *)
+  let rec merge_env = function
+    | [] -> [%internal_error] span
+    | EFrame :: _ as env -> env
+    | EAbs abs :: env when abs.abs_id = abs_id0 -> EAbs nabs :: merge_env env
+    | EAbs abs :: env when abs.abs_id = abs_id1 -> merge_env env
+    | EAbs abs :: env
+      when AbsId.Set.mem abs_id0 abs.parents
+           || AbsId.Set.mem abs_id1 abs.parents ->
+        let parents =
+          abs.parents |> AbsId.Set.remove abs_id0 |> AbsId.Set.remove abs_id1
+          |> AbsId.Set.add nabs.abs_id
+        in
+        EAbs { abs with parents } :: merge_env env
+    | elem :: env -> elem :: merge_env env
+  in
+  let ctx = { ctx with env = merge_env ctx.env } in
 
   (* Merge all the regions from the abstraction into one (the first - i.e., the
      one with the smallest id). Note that we need to do this in the whole
