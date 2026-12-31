@@ -137,7 +137,9 @@ def indexed_squares
   := do
   let e ← coreitertraitsiteratorIteratorIU32Inst.enumerate iter
   let m ←
-    core.iter.traits.iterator.Iterator.map.default
+    @core.iter.traits.iterator.Iterator.map.default
+      (core.iter.adapters.enumerate.Enumerate I) Std.U32
+      (indexed_squares.closure I) (Std.Usize × Std.U32)
       (core.iter.traits.iterator.IteratorEnumerate
       coreitertraitsiteratorIteratorIU32Inst)
       (indexed_squares.closure.Insts.CoreOpsFunctionFnMutTuplePairUsizeU32U32
