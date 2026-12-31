@@ -108,6 +108,7 @@ let lean_keywords : string list =
     "haveI";
     "haveI'";
     "hiding";
+    "idbg";
     "if";
     "impl_def";
     "import";
@@ -225,7 +226,6 @@ let lean_keywords : string list =
     "set_option";
     "show";
     "show_panel_widgets";
-    "show_raw_term";
     "show_term";
     "show_term_elab";
     "simproc";
