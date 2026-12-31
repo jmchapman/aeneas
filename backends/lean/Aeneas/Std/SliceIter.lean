@@ -547,4 +547,58 @@ theorem iter.IterMut.loop_updateBody.spec {T : Type _} [Inhabited T]
 
 end core.slice
 
+/-- Mutable-yielding iterators return an item write-back together with the
+    advanced state. This is a different method signature from shared iteration. -/
+structure core.iter.traits.iterator.IteratorMut (I : Type _) (T : Type _) where
+  next : I → Result (Option T × I × (I → Option T → I))
+
+@[reducible, rust_trait_impl
+  "core::iter::traits::iterator::Iterator<core::slice::iter::IterMut<'a, @T>, &'a mut @T>"]
+def core.iter.traits.iterator.IteratorSliceIterMut (T : Type _) :
+    core.iter.traits.iterator.IteratorMut (core.slice.iter.IterMut T) T :=
+  ⟨core.slice.iter.IteratorIterMut.next⟩
+
+/-- [Iterator::zip](https://doc.rust-lang.org/std/iter/trait.Iterator.html#method.zip)
+    with the mutable borrow in the left iterator. Only its state flows back. -/
+def core.iter.traits.iterator.Iterator.zip.mutLeft
+    {A U X Y B : Type _}
+    (_ia : core.iter.traits.iterator.IteratorMut A X)
+    (ib : core.iter.traits.collect.IntoIterator U Y B)
+    (a : A) (u : U) :
+    Result (core.iter.adapters.zip.Zip A B × (core.iter.adapters.zip.Zip A B → A)) := do
+  let b ← ib.into_iter u
+  ok (⟨a, b⟩, fun z => z.fst)
+
+/-- [Zip::next](https://doc.rust-lang.org/std/iter/struct.Zip.html) for a
+    mutable left iterator. An exhausted left side never advances the right
+    side. An exhausted right side drops the left item without changing it.
+    Compose with the future state, so writes to later items are preserved. -/
+def core.iter.adapters.zip.Zip.nextMutLeft
+    {A B X Y : Type _}
+    (ia : core.iter.traits.iterator.IteratorMut A X)
+    (ib : core.iter.traits.iterator.Iterator B Y)
+    (z : core.iter.adapters.zip.Zip A B) :
+    Result (Option (X × Y) × core.iter.adapters.zip.Zip A B ×
+      (core.iter.adapters.zip.Zip A B → Option (X × Y) → core.iter.adapters.zip.Zip A B)) := do
+  let (ox, a, back) ← ia.next z.fst
+  match ox with
+  | none => ok (none, ⟨a, z.snd⟩, fun w _ => { w with fst := back w.fst none })
+  | some x =>
+    let (oy, b) ← ib.next z.snd
+    match oy with
+    | none => ok (none, ⟨a, b⟩, fun w _ => { w with fst := back w.fst none })
+    | some y => ok (some (x, y), ⟨a, b⟩,
+        fun w p => { w with fst := back w.fst (p.map Prod.fst) })
+
+@[step]
+theorem core.iter.traits.iterator.Iterator.zip.mutLeft.spec
+    {A U X Y B : Type _}
+    (ia : core.iter.traits.iterator.IteratorMut A X)
+    (ib : core.iter.traits.collect.IntoIterator U Y B)
+    (a : A) (u : U) (h : ∃ b, ib.into_iter u = ok b) :
+    core.iter.traits.iterator.Iterator.zip.mutLeft ia ib a u
+      ⦃ z back => ib.into_iter u = ok z.snd ∧ z.fst = a ∧ ∀ w, back w = w.fst ⦄ := by
+  obtain ⟨b, hb⟩ := h
+  simp [core.iter.traits.iterator.Iterator.zip.mutLeft, hb, WP.spec_ok]
+
 end Aeneas.Std

@@ -43,6 +43,11 @@ let value_aggregate_to_string (env : fmt_env) (v : value_aggregate) : string =
       "@castToDyn("
       ^ Values.tvalue_to_string env v
       ^ ", " ^ trait_ref_to_string env tr ^ ")"
+  | VaIndirect (fn, args) ->
+      Values.tvalue_to_string env fn
+      ^ "("
+      ^ String.concat ", " (List.map (Values.tvalue_to_string env) args)
+      ^ ")"
   | VaFnDef fn_ptr -> "@fn_def(" ^ fn_ptr_to_string env fn_ptr ^ ")"
 
 let rec expr_to_string (env : fmt_env) (indent : string) (indent_incr : string)

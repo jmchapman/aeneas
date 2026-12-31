@@ -1217,6 +1217,8 @@ type unop =
 
 and cast_kind =
   | CastLit of literal_type * literal_type
+  | CastSharedPtr of ty
+      (** The target pointee of a shared thin pointer cast. *)
   | CastRawPtr of (literal_type * mutability) * (literal_type * mutability)
       (** When casting between raw pointers, we only support a subset of casts
       *)

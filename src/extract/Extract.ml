@@ -417,12 +417,12 @@ let extract_cast_kind_hol4 (span : Meta.span)
       extract_expr ~inside:true arg;
       F.pp_print_string fmt ")";
       if inside then F.pp_print_string fmt ")"
-  | CastRawPtr _ ->
+  | CastSharedPtr _ | CastRawPtr _ ->
       [%craise] span "Raw pointer casts are not implemented for HOL4"
 
 (** Extract a cast when the backend is not HOL4 (which receives a special
     treatment) *)
-let extract_cast_kind_gen (span : Meta.span)
+let extract_cast_kind_gen (span : Meta.span) (ctx : extraction_ctx)
     (extract_expr : inside:bool -> texpr -> unit) (fmt : F.formatter)
     ~(inside : bool) (kind : cast_kind) (arg : texpr) : unit =
   match kind with
@@ -504,6 +504,17 @@ let extract_cast_kind_gen (span : Meta.span)
       F.pp_print_space fmt ();
       extract_expr ~inside:true arg;
       if inside then F.pp_print_string fmt ")"
+  | CastSharedPtr ty ->
+      [%cassert] span
+        (backend () = Lean)
+        "Shared pointer casts require the Lean backend";
+      if inside then F.pp_print_string fmt "(";
+      F.pp_print_string fmt "RawPtr.cast_shared";
+      F.pp_print_space fmt ();
+      extract_ty span ctx fmt TypeDeclId.TreeSet.empty ~inside:true ty;
+      F.pp_print_space fmt ();
+      extract_expr ~inside:true arg;
+      if inside then F.pp_print_string fmt ")"
   | CastRawPtr ((_, _), (tgt_ty, tgt_mut)) ->
       [%cassert] span
         (backend () = Lean)
@@ -543,14 +554,14 @@ let extract_cast_kind_gen (span : Meta.span)
       extract_expr ~inside:true arg;
       if inside then F.pp_print_string fmt ")"
 
-let extract_cast_kind (span : Meta.span)
+let extract_cast_kind (span : Meta.span) (ctx : extraction_ctx)
     (extract_expr : inside:bool -> texpr -> unit) (fmt : F.formatter)
     ~(inside : bool) (kind : cast_kind) (arg : texpr) : unit =
   (* HOL4 has a special treatment *)
   match backend () with
   | HOL4 -> extract_cast_kind_hol4 span extract_expr fmt ~inside kind arg
   | FStar | Coq | Lean ->
-      extract_cast_kind_gen span extract_expr fmt ~inside kind arg
+      extract_cast_kind_gen span ctx extract_expr fmt ~inside kind arg
 
 (** Format a unary operation
 
@@ -562,7 +573,7 @@ let extract_cast_kind (span : Meta.span)
     - [inside]
     - unop
     - argument *)
-let extract_unop (span : Meta.span)
+let extract_unop (span : Meta.span) (ctx : extraction_ctx)
     (extract_expr : inside:bool -> texpr -> unit) (fmt : F.formatter)
     ~(inside : bool) (unop : unop) (arg : texpr) : unit =
   match unop with
@@ -573,7 +584,7 @@ let extract_unop (span : Meta.span)
       F.pp_print_space fmt ();
       extract_expr ~inside:true arg;
       if inside then F.pp_print_string fmt ")"
-  | Cast kind -> extract_cast_kind span extract_expr fmt ~inside kind arg
+  | Cast kind -> extract_cast_kind span ctx extract_expr fmt ~inside kind arg
 
 (** Format a binary operation
 
@@ -646,7 +657,12 @@ let extract_binop (span : Meta.span) (ctx : extraction_ctx)
       | Mul (OWrap, _)
       | Div (OWrap, _)
       | Shl (OWrap, _, _)
-      | Shr (OWrap, _, _) ) ) ->
+      | Shr (OWrap, _, _) ) ) -> (
+      let shift =
+        match binop with
+        | Shl _ | Shr _ -> true
+        | _ -> false
+      in
       let binop =
         match binop with
         | Add _ -> "add"
@@ -668,7 +684,14 @@ let extract_binop (span : Meta.span) (ctx : extraction_ctx)
       F.pp_print_space fmt ();
       extract_expr ~inside:true arg0;
       F.pp_print_space fmt ();
-      extract_expr ~inside:true arg1
+      (* The wrapping API expects u32. Casting the RHS preserves its
+         residue modulo the bit width of every Rust integer type. *)
+      match arg1.ty with
+      | TLiteral ((TInt _ | TUInt _) as src) when shift && src <> TUInt U32 ->
+          extract_cast_kind span ctx extract_expr fmt ~inside:true
+            (CastLit (src, TUInt U32))
+            arg1
+      | _ -> extract_expr ~inside:true arg1)
   | _ ->
       let binop_is_shift =
         match binop with
@@ -705,6 +728,31 @@ let extract_texpr_errors (fmt : F.formatter) =
   | FStar | Coq -> F.pp_print_string fmt "admit"
   | Lean -> F.pp_print_string fmt "sorry"
   | HOL4 -> F.pp_print_string fmt "(* ERROR: could not generate the code *)"
+
+(* The normal Iterator dictionary has no item write-back. Select the
+   mutable-left Zip model only for the registered IterMut dictionary. Match
+   builtin metadata, never a user declaration's printed name. *)
+
+let specialize_lean_zip ctx fun_id (generics : generic_args) name =
+  match (backend (), fun_id, generics.trait_refs) with
+  | Lean, FromLlbc (FunId fid, None), { trait_id = TraitImpl (iid, _); _ } :: _
+    -> (
+      match
+        ( ctx_lookup_fun_decl_info ctx fid,
+          TraitImplId.Map.find_opt iid ctx.trans_trait_impls )
+      with
+      | ( Some { f = { builtin_info = Some fn; _ }; _ },
+          Some { builtin_info = Some inst; _ } )
+        when inst.extract_name
+             = "core.iter.traits.iterator.IteratorSliceIterMut" -> (
+          match fn.extract_name with
+          | "core.iter.traits.iterator.Iterator.zip.trait_default" ->
+              "core.iter.traits.iterator.Iterator.zip.mutLeft"
+          | "core.iter.adapters.zip.Zip.Insts.CoreIterTraitsIteratorIteratorPair.next"
+            -> "core.iter.adapters.zip.Zip.nextMutLeft"
+          | _ -> name)
+      | _ -> name)
+  | _ -> name
 
 (** - [inside_do]: [true] if we are inside a do block. In Lean, controls whether
       we can print let-bindings or if we need to insert a [do] first. *)
@@ -912,7 +960,7 @@ and extract_function_call (span : Meta.span) (ctx : extraction_ctx)
        * Note that the way we generate the translation, we shouldn't get the
        * case where we have no argument (all functions are fully instantiated,
        * and no AST transformation introduces partial calls). *)
-      extract_unop span
+      extract_unop span ctx
         (extract_texpr span ctx fmt ~inside_do)
         fmt ~inside unop arg
   | Binop binop, [ arg0; arg1 ] ->
@@ -921,6 +969,32 @@ and extract_function_call (span : Meta.span) (ctx : extraction_ctx)
         (extract_texpr span ctx fmt ~inside_do)
         fmt ~inside binop arg0 arg1
   | Fun fun_id, _ ->
+      (* A nullary tuple struct reduces to unit in Lean, so its
+         parameters cannot be inferred from the constructor (). Pass
+         the complete instantiation for ordinary generated functions. *)
+      let explicit_call =
+        match (backend (), fun_id) with
+        | Lean, FromLlbc (FunId fid, _)
+          when (generics.types <> [] || generics.const_generics <> [])
+               && List.exists
+                    (fun (a : texpr) ->
+                      match a.e with
+                      | Qualif
+                          {
+                            id = AdtCons { adt_id = TAdtId _ as id; _ };
+                            generics;
+                          }
+                        when generics.types <> []
+                             || generics.const_generics <> [] ->
+                          PureUtils.type_decl_from_type_id_is_tuple_struct
+                            ctx.trans_ctx.type_ctx.type_infos id
+                      | _ -> false)
+                    args -> (
+            match ctx_lookup_fun_decl_info ctx fid with
+            | Some { f = { builtin_info = None; _ }; _ } -> true
+            | _ -> false)
+        | _ -> false
+      in
       let use_brackets = inside in
       if use_brackets then F.pp_print_string fmt "(";
       (* Print the function name.
@@ -971,6 +1045,7 @@ and extract_function_call (span : Meta.span) (ctx : extraction_ctx)
              true
          ]}
       *)
+      if explicit_call then F.pp_print_string fmt "@";
       (match fun_id with
       | FromLlbc (TraitMethod (trait_ref, method_name), lp_id) ->
           let trait_decl_id = trait_ref.trait_decl_ref.trait_decl_id in
@@ -991,72 +1066,87 @@ and extract_function_call (span : Meta.span) (ctx : extraction_ctx)
           F.pp_print_string fmt ("." ^ add_brackets fun_name)
       | _ ->
           let fun_name = ctx_get_function span fun_id ctx in
-          F.pp_print_string fmt fun_name);
+          F.pp_print_string fmt
+            (specialize_lean_zip ctx fun_id generics fun_name));
 
       (* Sanity check: HOL4 doesn't support const generics *)
       [%sanity_check] span (generics.const_generics = [] || backend () <> HOL4);
       (* Compute the information about the explicit/implicit input type parameters *)
       let explicit =
-        try
-          match fun_id with
-          | FromLlbc (FunId fun_decl_id, lp_id) -> begin
-              (* Lookup the function to retrieve the signature information *)
-              let trans_fun =
-                [%silent_unwrap] span (ctx_lookup_fun_decl_info ctx fun_decl_id)
-              in
-              let trans_fun =
-                match lp_id with
-                | None -> trans_fun.f
-                | Some (lp_id, true) -> Pure.LoopId.nth trans_fun.bodies lp_id
-                | Some (lp_id, false) -> Pure.LoopId.nth trans_fun.loops lp_id
-              in
-              let explicit = trans_fun.signature.explicit_info in
-              Some (adjust_explicit_info explicit false generics)
-            end
-          | FromLlbc (TraitMethod (trait_ref, method_id), lp_id) -> begin
-              [%sanity_check] span (lp_id = None);
-              let trait_decl =
-                TraitDeclId.Map.find trait_ref.trait_decl_ref.trait_decl_id
-                  ctx.trans_trait_decls
-              in
-              let meth =
-                List.find
-                  (fun (meth : trait_method) -> meth.method_id = method_id)
-                  trait_decl.methods
-              in
-              let explicit = meth.signature.explicit_info in
-              Some (adjust_explicit_info explicit true generics)
-            end
-          | Pure
-              (UpdateAtIndex Array | IndexAtIndex Array | IndexMutAtIndex Array)
-            ->
-              Some
-                {
-                  explicit_types = [ Implicit ];
-                  explicit_const_generics = [ Implicit ];
-                }
-          | Pure
-              (UpdateAtIndex Slice | IndexAtIndex Slice | IndexMutAtIndex Slice)
-            ->
-              Some
-                { explicit_types = [ Implicit ]; explicit_const_generics = [] }
-          | Pure Discriminant ->
-              Some
-                { explicit_types = [ Implicit ]; explicit_const_generics = [] }
-          | Pure ToResult ->
-              Some
-                { explicit_types = [ Implicit ]; explicit_const_generics = [] }
-          | Pure ResultUnwrapMut ->
-              Some
-                {
-                  explicit_types = [ Implicit; Implicit ];
-                  explicit_const_generics = [];
-                }
-          | Pure _ -> None
-        with CFailure _ ->
-          (* Fallback if, for instance, we could not lookup the declaration *)
-          [%save_error] span "Internal error";
-          None
+        if explicit_call then None
+        else
+          try
+            match fun_id with
+            | FromLlbc (FunId fun_decl_id, lp_id) -> begin
+                (* Lookup the function to retrieve the signature information *)
+                let trans_fun =
+                  [%silent_unwrap] span
+                    (ctx_lookup_fun_decl_info ctx fun_decl_id)
+                in
+                let trans_fun =
+                  match lp_id with
+                  | None -> trans_fun.f
+                  | Some (lp_id, true) -> Pure.LoopId.nth trans_fun.bodies lp_id
+                  | Some (lp_id, false) -> Pure.LoopId.nth trans_fun.loops lp_id
+                in
+                let explicit = trans_fun.signature.explicit_info in
+                Some (adjust_explicit_info explicit false generics)
+              end
+            | FromLlbc (TraitMethod (trait_ref, method_id), lp_id) -> begin
+                [%sanity_check] span (lp_id = None);
+                let trait_decl =
+                  TraitDeclId.Map.find trait_ref.trait_decl_ref.trait_decl_id
+                    ctx.trans_trait_decls
+                in
+                let meth =
+                  List.find
+                    (fun (meth : trait_method) -> meth.method_id = method_id)
+                    trait_decl.methods
+                in
+                let explicit = meth.signature.explicit_info in
+                Some (adjust_explicit_info explicit true generics)
+              end
+            | Pure
+                ( UpdateAtIndex Array
+                | IndexAtIndex Array
+                | IndexMutAtIndex Array ) ->
+                Some
+                  {
+                    explicit_types = [ Implicit ];
+                    explicit_const_generics = [ Implicit ];
+                  }
+            | Pure
+                ( UpdateAtIndex Slice
+                | IndexAtIndex Slice
+                | IndexMutAtIndex Slice ) ->
+                Some
+                  {
+                    explicit_types = [ Implicit ];
+                    explicit_const_generics = [];
+                  }
+            | Pure Discriminant ->
+                Some
+                  {
+                    explicit_types = [ Implicit ];
+                    explicit_const_generics = [];
+                  }
+            | Pure ToResult ->
+                Some
+                  {
+                    explicit_types = [ Implicit ];
+                    explicit_const_generics = [];
+                  }
+            | Pure ResultUnwrapMut ->
+                Some
+                  {
+                    explicit_types = [ Implicit; Implicit ];
+                    explicit_const_generics = [];
+                  }
+            | Pure _ -> None
+          with CFailure _ ->
+            (* Fallback if, for instance, we could not lookup the declaration *)
+            [%save_error] span "Internal error";
+            None
       in
       (* Filter the generics.
 
@@ -3436,6 +3526,61 @@ let extract_trait_impl_method_items (ctx : extraction_ctx) (fmt : F.formatter)
     F.pp_print_space fmt ();
     extract_admit fmt
 
+(** A diamond of supertraits may give us distinct parameters for the same
+    associated type. Check the type of each dictionary passed to a parent
+    against its instantiated formal parameter. Only transport a local clause
+    across a single differing type variable. The equality is a proof obligation
+    at every use of the enclosing impl, discharged by reflexivity in Lean. *)
+let lean_parent_transports (ctx : extraction_ctx) (impl : trait_impl)
+    (parent : trait_ref) =
+  let difference (actual : generic_args) (expected : generic_args) =
+    if
+      actual.const_generics <> expected.const_generics
+      || actual.trait_refs <> expected.trait_refs
+      || List.compare_lengths actual.types expected.types <> 0
+    then None
+    else
+      match
+        List.filter
+          (fun (a, b) -> a <> b)
+          (List.combine actual.types expected.types)
+      with
+      | [ (TVar (Free a), TVar (Free b)) ] -> Some (a, b)
+      | _ -> None
+  in
+  match parent.trait_id with
+  | TraitImpl (id, args) when backend () = Lean -> (
+      match TraitImplId.Map.find_opt id ctx.trans_trait_impls with
+      | Some { builtin_info = None; generics = params; _ }
+        when List.compare_lengths params.types args.types = 0
+             && List.compare_lengths params.const_generics args.const_generics
+                = 0
+             && List.compare_lengths params.trait_clauses args.trait_refs = 0 ->
+          let subst = make_subst_from_generics params args in
+          let check i ((formal : trait_param), (actual : trait_ref)) =
+            match actual.trait_id with
+            | Clause (Free cid) -> (
+                match
+                  List.find_opt
+                    (fun (p : trait_param) -> p.clause_id = cid)
+                    impl.generics.trait_clauses
+                with
+                | Some bound when bound.trait_id = formal.trait_id ->
+                    let expected =
+                      generic_args_substitute subst formal.generics
+                    in
+                    Option.map
+                      (fun eq -> (i, eq))
+                      (difference bound.generics expected)
+                | _ -> None)
+            | _ -> None
+          in
+          List.filter_map Fun.id
+            (List.mapi check
+               (List.combine params.trait_clauses args.trait_refs))
+      | _ -> [])
+  | _ -> []
+
 (** Extract a trait implementation *)
 let extract_trait_impl (ctx : extraction_ctx) (fmt : F.formatter)
     ~(is_rec : bool) (impl : trait_impl) : unit =
@@ -3547,6 +3692,27 @@ let extract_trait_impl (ctx : extraction_ctx) (fmt : F.formatter)
   extract_generic_params span ctx fmt TypeDeclId.TreeSet.empty Item
     impl.generics (Some impl.explicit_info) type_params cg_params trait_clauses;
 
+  let parents =
+    List.map
+      (fun parent -> (parent, lean_parent_transports ctx impl parent))
+      impl.parent_trait_refs
+  in
+  let equalities =
+    List.concat_map (fun (_, casts) -> List.map snd casts) parents
+    |> List.sort_uniq compare
+  in
+  let ctx, proofs =
+    List.fold_left
+      (fun (ctx, proofs) ((a, b) as eq) ->
+        let name = basename_to_unique ctx "assocEq" in
+        let ty id = ctx_get_type_var span Item id ctx in
+        F.pp_print_space fmt ();
+        F.pp_print_string fmt
+          ("(" ^ name ^ " : " ^ ty a ^ " = " ^ ty b ^ " := by rfl)");
+        (ctx_reserve_names [ name ] ctx, (eq, name) :: proofs))
+      (ctx, []) equalities
+  in
+
   (* Print the type *)
   F.pp_print_space fmt ();
   F.pp_print_string fmt ":";
@@ -3647,24 +3813,34 @@ let extract_trait_impl (ctx : extraction_ctx) (fmt : F.formatter)
 
     (* The parent clauses *)
     List.iter
-      (fun (clause, trait_ref) ->
+      (fun (clause, ((parent : trait_ref), casts)) ->
         let item_name =
           ctx_get_trait_parent_clause span trait_decl_id clause.T.clause_id ctx
         in
         let ty () =
           F.pp_print_space fmt ();
-          extract_trait_ref span ctx fmt TypeDeclId.TreeSet.empty ~inside:false
-            trait_ref
+          let transports =
+            List.map
+              (fun (i, eq) ->
+                (i, [%silent_unwrap] span (List.assoc_opt eq proofs)))
+              casts
+          in
+          extract_trait_instance_id span ctx fmt TypeDeclId.TreeSet.empty
+            ~inside:false ~transports parent.trait_decl_ref parent.trait_id
         in
         extract_trait_impl_item ctx fmt item_name ty)
-      (List.combine trait_decl.implied_clauses impl.parent_trait_refs);
+      (List.combine trait_decl.implied_clauses parents);
 
     (* The methods.
 
        If the [filter_trait_impl_methods] option is on, we skip the methods
        which are absent from the model of the trait declaration. *)
     let keep_method : string -> bool =
-      if not !filter_trait_impl_methods then fun _ -> true
+      if
+        not
+          (!filter_trait_impl_methods
+          || (backend () = Lean && not impl.item_meta.is_local))
+      then fun _ -> true
       else
         let pure_trait_decl =
           [%unwrap_with_span] span

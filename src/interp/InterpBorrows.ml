@@ -663,6 +663,38 @@ let give_back_value (span : Meta.span) (bid : BorrowId.id) (nv : tvalue)
   (* *)
   ctx
 
+(** A mutable write-back can introduce a child loan only below the mutable
+    projection. In a product such as [Zip<IterMut<'a, T>, Iter<'b, U>>],
+    returning the left iterator cannot change the right one. In particular,
+    making the two sibling projections reborrow one another creates a cycle.
+
+    Only separate arguments of a lifetime-free constructor when each argument
+    uses exclusively ended or exclusively retained regions. Keep the existing
+    conservative treatment for nested references, lifetime parameters on the
+    constructor itself, and associated types. *)
+let may_give_back_inner_borrows ctx ended_regions ty =
+  let infos = ctx.type_ctx.type_infos in
+  let independent = function
+    | TAdt
+        {
+          generics =
+            { regions = []; trait_refs = []; types = _ :: _ :: _ as types; _ };
+          _;
+        } ->
+        ty_is_rty ty
+        && (not (ty_has_hidden_static infos ty))
+        && List.for_all
+             (fun ty ->
+               not
+                 (ty_has_regions_in_set infos ended_regions ty
+                 && ty_has_regions_in_pred infos
+                      (fun r -> not (region_in_set r ended_regions))
+                      ty))
+             types
+    | _ -> false
+  in
+  ty_has_mut_borrows infos ty && not (independent ty)
+
 (** Update the borrow projectors upon ending some regions in a symbolic value.
 
     Because doing this introduces a fresh symbolic value which may contain
@@ -743,7 +775,7 @@ let end_aproj_borrows (span : Meta.span) (ended_regions : region_set)
      loans. Ending a shared-only projection must leave sibling projectors
      on the same symbolic value alone. *)
   let include_outlive =
-    ty_has_mut_borrows ctx.type_ctx.type_infos proj.proj_ty
+    may_give_back_inner_borrows ctx ended_regions proj.proj_ty
   in
   update_intersecting_aproj_borrows span ~fail_if_unchanged:true
     ~include_owned:true ~include_outlive ~update_shared:None ~update_mut
@@ -828,7 +860,7 @@ let give_back_symbolic_value (_config : config) (span : Meta.span)
   in
   (* Mirror [end_aproj_borrows] on the loan side. *)
   let include_outlive =
-    ty_has_mut_borrows ctx.type_ctx.type_infos proj.proj_ty
+    may_give_back_inner_borrows ctx ended_regions proj.proj_ty
   in
   update_intersecting_aproj_loans span ~fail_if_unchanged:true
     ~include_owned:true ~include_outlive ended_regions proj subst esubst ctx
@@ -1237,6 +1269,27 @@ and end_abs_aux (config : config) (span : Meta.span) ~(snapshots : bool)
         AbsId.to_string abs_id
         ^ "\n- context after parent abstractions ended:\n"
         ^ eval_ctx_to_string ~span:(Some span) ctx];
+
+      (* A pending outer write-back may insert a loan at the very level
+         we are about to end. Finish that write-back before discharging
+         the borrowers of the returned value, so the new loan and any
+         escaping references have to be checked as well. *)
+      let ctx, cc =
+        if level = 0 then (ctx, cc)
+        else
+          let pending =
+            List.filter_map
+              (fun (v : tavalue) ->
+                match v.value with
+                | ABorrow (AIgnoredMutBorrow (Some bid, _)) -> Some bid
+                | _ -> None)
+              abs.avalues
+          in
+          comp cc
+            (end_loans_aux config span ~snapshots chain
+               (BorrowId.Set.of_list pending)
+               ctx)
+      in
 
       (* End the strict sub-abstractions *)
       let ctx, cc =

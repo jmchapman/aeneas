@@ -364,6 +364,9 @@ type names_maps = {
           dependently typed language, we might have an issue if the field of a
           record has, say, the name "u32", and another field of the same record
           refers to "u32" (for instance in its type). *)
+  lean_namespaces : StringSet.t;
+      (** Reserved for local binders only. A root declaration may share its name
+          with a namespace containing its own auxiliary items. *)
   adt_projectors : StringSet.t;
       (** For Lean, we store the set of fully qualifed field projectors to check
           if some names are shared between methods and fields. If this happens,
@@ -1325,6 +1328,7 @@ let initialize_names_maps () : names_maps =
       names_map;
       unsafe_names_map;
       strict_names_map;
+      lean_namespaces = StringSet.empty;
       adt_projectors = StringSet.empty;
     }
   in
@@ -2124,6 +2128,7 @@ let basename_to_unique (ctx : extraction_ctx) (name : string) =
        the backend allows such collisions *)
     StringSet.mem s ctx.names_maps.names_map.names_set
     || StringSet.mem s ctx.names_maps.strict_names_map.names_set
+    || StringSet.mem s ctx.names_maps.lean_namespaces
   in
   basename_to_unique_aux collision name_append_index name
 
@@ -2543,6 +2548,15 @@ let ctx_add_termination_measure (def : fun_decl) (ctx : extraction_ctx) :
     name ctx
 
 (* TODO: move to Extract *)
+(* A local named like the root of a qualified Lean identifier
+   turns an ordinary call or type annotation into field notation. *)
+let reserve_lean_namespace name ctx =
+  match (backend (), String.split_on_char '.' name) with
+  | Lean, root :: _ :: _ ->
+      let lean_namespaces = StringSet.add root ctx.names_maps.lean_namespaces in
+      { ctx with names_maps = { ctx.names_maps with lean_namespaces } }
+  | _ -> ctx
+
 let ctx_add_fun_decl (def : fun_decl) (ctx : extraction_ctx) : extraction_ctx =
   (* A global initializer body is not a function: it is registered as a global
      (see [ctx_add_global_decl]) and inlined into the global definition, so it
@@ -2555,7 +2569,10 @@ let ctx_add_fun_decl (def : fun_decl) (ctx : extraction_ctx) : extraction_ctx =
     (* Add the function name *)
     let def_name = ctx_compute_fun_name def false ctx in
     let fun_id = (Pure.FunId def_id, def.loop_id) in
-    ctx_add def.item_meta.span (FunId (FromLlbc fun_id)) def_name ctx
+    let ctx =
+      ctx_add def.item_meta.span (FunId (FromLlbc fun_id)) def_name ctx
+    in
+    reserve_lean_namespace def_name ctx
 
 let ctx_compute_type_decl_name (ctx : extraction_ctx) (def : type_decl) : string
     =

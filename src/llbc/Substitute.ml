@@ -147,7 +147,18 @@ let no_abs_id_subst span =
 
 let subst_ids_visitor (subst : id_subst) =
   object (self : 'self)
-    inherit [_] map_env
+    inherit [_] map_env as super
+
+    (* Region IDs on a local binder belong to a different namespace
+       from a context's free region IDs. Preserve binding occurrences
+       and the corresponding de Bruijn indices during reborrows. *)
+    method! visit_region_param _ rp = rp
+
+    method! visit_RVar env var =
+      match var with
+      | Bound _ -> RVar var
+      | Free _ -> super#visit_RVar env var
+
     method! visit_type_var_id _ id = subst.ty_subst id
     method! visit_const_generic_var_id _ id = subst.cg_subst id
     method! visit_region_id _ rid = subst.r_subst rid

@@ -46,7 +46,10 @@ let erase_body_regions (crate : crate) (f : fun_decl) : fun_decl =
 
   let erase_visitor =
     object
-      inherit [_] map_statement
+      inherit [_] map_statement as super
+
+      method! visit_TFnPtr env sg =
+        TypesUtils.normalize_erased_fn_ptr (super#visit_TFnPtr env sg)
 
       method! visit_fn_operand _ x =
         (* Do not erase the use of body regions inside function operands *)
@@ -421,6 +424,205 @@ let update_array_default (crate : crate) : crate =
     visitor#visit_crate None crate
 
 exception FoundStatement of statement
+
+(** Forward early returns through nested loops before [update_loops]. On each
+    exit from an inner loop, a fresh local carries either the whole return value
+    or None. Unlike a separate flag and return slot, a tagged payload cannot
+    require reading an uninitialized slot at the join. *)
+let propagate_nested_returns (crate : crate) (f : fun_decl) : fun_decl =
+  match f.body with
+  | StructuredBody body ->
+      let span = f.item_meta.span in
+      let locals = body.locals in
+      let _, gen =
+        LocalId.mk_stateful_generator_starting_at_id
+          (LocalId.of_int (List.length locals.locals))
+      in
+      let added = ref [] in
+      let option_id =
+        lazy
+          (let ident n = PeIdent (n, Disambiguator.zero) in
+           let id =
+             TypeDecls.fold
+               (fun id (d : type_decl) acc ->
+                 match (d.kind, d.generics.types) with
+                 | ( Enum
+                       [
+                         { id = none; variant_name = "None"; fields = []; _ };
+                         {
+                           id = some;
+                           variant_name = "Some";
+                           fields = [ { field_ty = TVar (Free v); _ } ];
+                           _;
+                         };
+                       ],
+                     [ t ] )
+                   when d.item_meta.name
+                        = List.map ident [ "core"; "option"; "Option" ]
+                        && none = VariantId.zero
+                        && some = VariantId.of_int 1
+                        && t.index = v -> Some id
+                 | _ -> acc)
+               crate.type_decls None
+           in
+           [%unwrap_with_span] span id
+             "Nested early returns require core::option::Option")
+      in
+      let lower (st : statement) (b : block) single_return =
+        let ret = [%silent_unwrap] span (List.nth_opt locals.locals 0) in
+        let result : place =
+          { kind = PlaceLocal ret.index; ty = ret.local_ty }
+        in
+        let tref : type_decl_ref =
+          {
+            id = Lazy.force option_id;
+            builtin = None;
+            generics = { empty_generic_args with types = [ result.ty ] };
+          }
+        in
+        let var =
+          {
+            index = gen ();
+            local_ty = TAdt tref;
+            name = None;
+            span = st.span;
+            is_mutable = true;
+            borrowck_constraints = [];
+            drop_flag_for = None;
+          }
+        in
+        added := var :: !added;
+        let slot : place = { kind = PlaceLocal var.index; ty = var.local_ty } in
+        let none = VariantId.zero and some = VariantId.of_int 1 in
+        let stmt kind : statement = { st with kind; comments_before = [] } in
+        let branch variant args =
+          stmt
+            (Assign
+               (slot, Aggregate (AggregatedAdt (tref, Some variant, None), args)))
+        in
+        (* On a unique return, postpone its trailing cleanup until after
+           unwrapping the payload. The other exit still needs those locals.
+           Keep all cleanup actions, including drops, in source order. *)
+        let inner_locals = ref LocalId.Set.empty in
+        let live =
+          object
+            inherit [_] iter_statement
+
+            method! visit_StorageLive _ id =
+              inner_locals := LocalId.Set.add id !inner_locals
+          end
+        in
+        live#visit_block () b;
+        let cleanup = ref [] in
+        let split_cleanup statements =
+          match List.rev statements with
+          | ({ kind = Return; _ } as ret) :: rev when single_return ->
+              let rec split tail = function
+                | ({ kind = StorageDead _ | Drop _; _ } as s) :: rest ->
+                    split (s :: tail) rest
+                | rest ->
+                    let rec separate prefix = function
+                      | ({ kind = StorageDead id; _ } as s) :: tail
+                        when LocalId.Set.mem id !inner_locals ->
+                          separate (s :: prefix) tail
+                      | tail ->
+                          cleanup := tail;
+                          List.rev_append prefix [ ret ]
+                    in
+                    separate rest tail
+              in
+              split [] rev
+          | _ -> statements
+        in
+        let exits =
+          object (self)
+            inherit [_] map_statement
+            method! visit_Loop _ loop = Loop loop
+
+            method! visit_block () block =
+              let replace (s : statement) =
+                match s.kind with
+                | Return ->
+                    [ branch some [ Move result ]; { s with kind = Break 0 } ]
+                | Break 0 -> [ branch none []; s ]
+                | _ -> [ self#visit_statement () s ]
+              in
+              {
+                block with
+                statements =
+                  List.concat_map replace (split_cleanup block.statements);
+              }
+          end
+        in
+        let payload : place =
+          {
+            kind = PlaceProjection (slot, Field (Some some, FieldId.zero));
+            ty = result.ty;
+          }
+        in
+        let case v n =
+          let c : constant_expr =
+            {
+              kind = CDiscriminant (tref, v);
+              ty = TScalar (TInteger (Signed Isize));
+            }
+          in
+          (c, BranchId.of_int n)
+        in
+        let switch =
+          {
+            scrutinee = SwitchDiscriminant slot;
+            branches = [ case some 0; case none 1 ];
+            fallback = None;
+          }
+        in
+        let loop = exits#visit_block () b in
+        let some_b =
+          {
+            b with
+            statements =
+              (stmt (Assign (result, Use (Move payload, NoRetag))) :: !cleanup)
+              @ [ stmt Return ];
+          }
+        in
+        [
+          { st with kind = Loop loop };
+          stmt (Switch (switch, [ some_b; { b with statements = [] } ]));
+        ]
+      in
+      let count_returns b =
+        let n = ref 0 in
+        let test =
+          object
+            inherit [_] iter_statement
+            method! visit_Loop _ _ = ()
+            method! visit_Return _ = incr n
+          end
+        in
+        test#visit_block () b;
+        !n
+      in
+      let visitor =
+        object (self)
+          inherit [_] map_statement
+
+          method! visit_block depth b =
+            let rewrite (s : statement) =
+              match s.kind with
+              | Loop inner ->
+                  let inner = self#visit_block (depth + 1) inner in
+                  let n = if depth = 0 then 0 else count_returns inner in
+                  if n > 0 then lower s inner (n = 1)
+                  else [ { s with kind = Loop inner } ]
+              | _ -> [ self#visit_statement depth s ]
+            in
+            { b with statements = List.concat_map rewrite b.statements }
+        end
+      in
+      let updated = visitor#visit_block 0 body.body in
+      let locals = { locals with locals = locals.locals @ List.rev !added } in
+      { f with body = StructuredBody { body with body = updated; locals } }
+  | _ -> f
 
 (** Check that loops:
     - do not contain early returns
@@ -2402,7 +2604,465 @@ let fix_anon_const_initializers (crate : crate) (f : fun_decl) : fun_decl =
     }
   else f
 
+(** Charon can encode a direct return of a mutable reference argument as [Read]
+    (not a Rust [Copy]). After filtering argument storage markers, recognize
+    only the entire straight-line identity body. Check the original signature,
+    including the lifetime: the source cannot be used before or after this
+    transfer, and the retag on the return value is preserved. *)
+let move_returned_mut_ref (_ : crate) (f : fun_decl) : fun_decl =
+  match f.body with
+  | StructuredBody
+      ({
+         body =
+           {
+             statements =
+               [
+                 ({
+                    kind =
+                      Assign
+                        ( ({ kind = PlaceLocal dst; _ } as dest),
+                          Use
+                            ( Read
+                                ({
+                                   kind = PlaceLocal src;
+                                   ty = TRef (_, _, RMut);
+                                 } as arg),
+                              YesRetag ) );
+                    _;
+                  } as st);
+                 ({ kind = Return; _ } as ret);
+               ];
+             _;
+           } as block;
+         _;
+       } as body)
+    when dst = LocalId.zero && src <> dst
+         && List.length body.locals.locals = body.locals.arg_count + 1
+         && LocalId.to_int src <= body.locals.arg_count
+         && arg.ty = dest.ty
+         && List.nth_opt f.signature.inputs (LocalId.to_int src - 1)
+            = Some f.signature.output ->
+      let st = { st with kind = Assign (dest, Use (Move arg, YesRetag)) } in
+      let body = { body with body = { block with statements = [ st; ret ] } } in
+      { f with body = StructuredBody body }
+  | _ -> f
+
+(** Specialize the transparent forwarding implementation of Iterator::next for
+    &mut I. Its complete body reads the reference and immediately calls the same
+    method on I. The caller has just borrowed the reference into a temporary
+    which it moves exactly once. Borrow the pointee for that call instead,
+    retaining the concrete impl, destination and unwind edge. This keeps the
+    element and iterator write-backs in one call. *)
+let forward_iterator_next (crate : crate) (f : fun_decl) : fun_decl =
+  let iterator =
+    NameMatcher.parse_pattern "core::iter::traits::iterator::Iterator"
+  in
+  let erase_body =
+    object
+      inherit [_] map_ty
+      method! visit_RBody _ _ = RErased
+      method! visit_RVar _ _ = RErased
+    end
+  in
+  let forwards tid mid (callee : fun_decl) =
+    match
+      (callee.body, callee.generics.trait_clauses, callee.signature.inputs)
+    with
+    | StructuredBody body, [ clause ], [ TRef (_, TRef (_, it, RMut), RMut) ]
+      -> (
+        let stmts =
+          List.filter_map
+            (fun (s : statement) ->
+              match s.kind with
+              | StorageLive _ | StorageDead _ | Borrowck _ -> None
+              | k -> Some k)
+            body.body.statements
+        in
+        match stmts with
+        | [
+         Assign
+           ( { kind = PlaceLocal t; _ },
+             Use
+               ( Read
+                   {
+                     kind = PlaceProjection ({ kind = PlaceLocal arg; _ }, Deref);
+                     _;
+                   },
+                 NoRetag ) );
+         Call
+           ( {
+               func =
+                 FnOpRegular
+                   {
+                     kind =
+                       TraitMethod
+                         ( {
+                             kind = Clause (Free cid, { regions = [] });
+                             trait_decl_ref;
+                           },
+                           m );
+                     generics =
+                       {
+                         regions = [ _ ];
+                         types = [];
+                         const_generics = [];
+                         trait_refs = [];
+                       };
+                   };
+               args = [ Move { kind = PlaceLocal tmp; _ } ];
+               _;
+             },
+             { kind = PlaceLocal dst; _ },
+             unwind );
+         Return;
+        ] ->
+            LocalId.to_int arg = 1
+            && dst = LocalId.zero && t = tmp && m = mid
+            && cid = clause.clause_id && trait_decl_ref.id = tid
+            && clause.trait.binder_value = trait_decl_ref
+            && (match trait_decl_ref.generics.types with
+               | [ self; _ ] -> self = it
+               | _ -> false)
+            && List.for_all
+                 (fun (s : statement) ->
+                   match s.kind with
+                   | StorageDead _ | UnwindResume -> true
+                   | _ -> false)
+                 unwind.statements
+        | _ -> false)
+    | _ -> false
+  in
+  let resolve fid (generics : generic_args) =
+    let ( let* ) = Option.bind in
+    let* d = FunDecls.find_opt fid crate.fun_decls in
+    match (d.src, generics.trait_refs, generics.regions) with
+    | ( TraitImplFun (_, tr, mid, _),
+        [
+          {
+            binder_regions = [];
+            binder_value = { kind = TraitImpl impl; _ };
+            _;
+          };
+        ],
+        [ _; r ] ) ->
+        let* td = TraitDecls.find_opt tr.id crate.trait_decls in
+        let* inst = TraitImpls.find_opt impl.id crate.trait_impls in
+        if
+          inst.impl_trait.id = tr.id
+          && ExtractName.match_name crate iterator td.item_meta.name
+          && Charon.GAstUtils.get_method_name crate tr.id mid = "next"
+          && forwards tr.id mid d
+        then
+          Substitute.lookup_and_subst_trait_impl_method inst mid impl.generics
+            { empty_generic_args with regions = [ r ] }
+        else None
+    | _ -> None
+  in
+  match f.body with
+  | StructuredBody body ->
+      let locals = body.locals in
+      let _, gen =
+        LocalId.mk_stateful_generator_starting_at_id
+          (LocalId.of_int (List.length locals.locals))
+      in
+      let added = ref [] in
+      let rec rewrite = function
+        | ({
+             kind =
+               Assign
+                 ( {
+                     kind = PlaceLocal tmp;
+                     ty = TRef (r, TRef (_, ty, RMut), RMut);
+                   },
+                   RvRef (src, ((BMut | BTwoPhaseMut) as bk), meta) );
+             _;
+           } as borrow)
+          :: ({
+                kind =
+                  Call
+                    ( ({
+                         func = FnOpRegular { kind = Fun fid; generics };
+                         args = [ Move { kind = PlaceLocal moved; _ } ];
+                         _;
+                       } as call),
+                      dest,
+                      unwind );
+                _;
+              } as st)
+          :: rest
+          when moved = tmp
+               && meta = Constant mk_unit_const
+               && (match rest with
+                  | { kind = StorageDead id; _ } :: _ -> id = tmp
+                  | _ -> false)
+               &&
+               match generics.types with
+               | [ it; _ ] -> erase_body#visit_ty () it = ty
+               | _ -> false -> (
+            match resolve fid generics with
+            | Some target ->
+                let index = gen () in
+                let local_ty = TRef (r, ty, RMut) in
+                let arg : place = { kind = PlaceLocal index; ty = local_ty } in
+                let inner : place =
+                  { kind = PlaceProjection (src, Deref); ty }
+                in
+                let var : local =
+                  {
+                    index;
+                    local_ty;
+                    name = None;
+                    span = borrow.span;
+                    is_mutable = true;
+                    borrowck_constraints = [];
+                    drop_flag_for = None;
+                  }
+                in
+                added := var :: !added;
+                let func =
+                  FnOpRegular
+                    { kind = Fun target.id; generics = target.generics }
+                in
+                { borrow with kind = Assign (arg, RvRef (inner, bk, meta)) }
+                :: {
+                     st with
+                     kind =
+                       Call
+                         ({ call with func; args = [ Move arg ] }, dest, unwind);
+                   }
+                :: rewrite rest
+            | None -> borrow :: st :: rewrite rest)
+        | hd :: tl -> hd :: rewrite tl
+        | [] -> []
+      in
+      let visitor =
+        object
+          inherit [_] map_statement as super
+
+          method! visit_block env b =
+            let b = super#visit_block env b in
+            { b with statements = rewrite b.statements }
+        end
+      in
+      let updated = visitor#visit_block () body.body in
+      let locals = { locals with locals = locals.locals @ List.rev !added } in
+      { f with body = StructuredBody { body with body = updated; locals } }
+  | _ -> f
+
+(** Charon may leave shared field reads on a local opaque record. For a
+    read-only function table, represent the interface as the original opaque
+    carrier together with the observed projections. The view is supplied by the
+    caller. No function pointers are manufactured. *)
+let opaque_table_views (crate : crate) =
+  let selected =
+    Option.map
+      (fun groups ->
+        List.concat_map Charon.GAstUtils.declaration_group_to_list groups
+        |> List.fold_left
+             (fun ids item ->
+               match item with
+               | IdFun id -> FunDeclId.TreeSet.add id ids
+               | _ -> ids)
+             FunDeclId.TreeSet.empty)
+      crate.declarations
+  in
+  let selected id =
+    Option.fold ~none:true ~some:(FunDeclId.TreeSet.mem id) selected
+  in
+  let unsupported = ref [] in
+  let tables = ref TypeDeclId.TreeMap.empty in
+  let projected (p : place) =
+    match p.kind with
+    | PlaceProjection
+        ( ({ ty = TAdt { id; generics; builtin = None }; _ } as base),
+          Field (None, field) ) -> (
+        match TypeDecls.find_opt id crate.type_decls with
+        | Some ({ kind = Opaque; _ } as d) when d.item_meta.is_local ->
+            Some (d, generics, base, field)
+        | _ -> None)
+    | _ -> None
+  in
+  let add_field span (d : type_decl) (args : generic_args) fid ty =
+    let params = d.generics in
+    [%cassert] span
+      (params
+       = { empty_generic_params with const_generics = params.const_generics }
+      && args = { empty_generic_args with const_generics = args.const_generics }
+      && List.compare_lengths params.const_generics args.const_generics = 0)
+      "Unsupported opaque table generics";
+    let subst =
+      List.fold_left2
+        (fun subst (arg : constant_expr) (p : const_generic_param) ->
+          match arg.kind with
+          | CVar (Free v)
+            when p.ty = arg.ty && not (ConstGenericVarId.Map.mem v subst) ->
+              ConstGenericVarId.Map.add v p.index subst
+          | _ ->
+              [%craise] span
+                "Cannot abstract this opaque projection over const parameters")
+        ConstGenericVarId.Map.empty args.const_generics params.const_generics
+    in
+    let abstract =
+      object
+        inherit [_] map_ty
+
+        method! visit_const_generic_var_id _ id =
+          [%unwrap_with_span] span
+            (ConstGenericVarId.Map.find_opt id subst)
+            "Free const parameter in opaque projection"
+      end
+    in
+    let ty = abstract#visit_ty () ty in
+    let fields =
+      Option.value ~default:FieldId.Map.empty
+        (TypeDeclId.TreeMap.find_opt d.def_id !tables)
+    in
+    (match FieldId.Map.find_opt fid fields with
+    | Some other ->
+        [%cassert] span (ty = other) "Inconsistent types for opaque field"
+    | None -> ());
+    tables :=
+      TypeDeclId.TreeMap.add d.def_id (FieldId.Map.add fid ty fields) !tables
+  in
+  let collect =
+    object
+      inherit [_] iter_statement as super
+      method! visit_statement _ st = super#visit_statement st.span st
+
+      method! visit_Copy span p tr =
+        match (projected p, p.ty) with
+        | ( Some
+              ( d,
+                args,
+                {
+                  kind =
+                    PlaceProjection ({ ty = TRef (_, _, RShared); _ }, Deref);
+                  _;
+                },
+                fid ),
+            TFnPtr sg )
+          when TypesAnalysis.readonly_fn_ptr sg ->
+            add_field span d args fid p.ty
+        | _ -> super#visit_Copy span p tr
+
+      method! visit_place span p =
+        match projected p with
+        | Some (d, _, _, _) ->
+            unsupported := (span, d.def_id) :: !unsupported;
+            super#visit_place span p
+        | None -> super#visit_place span p
+    end
+  in
+  FunDecls.iter
+    (fun _ (f : fun_decl) ->
+      match f.body with
+      | StructuredBody b when selected f.def_id ->
+          collect#visit_block f.item_meta.span b.body
+      | _ -> ())
+    crate.fun_decls;
+  List.iter
+    (fun (span, id) ->
+      [%cassert] span
+        (not (TypeDeclId.TreeMap.mem id !tables))
+        "Mixed projection and unsupported access to an opaque function table")
+    !unsupported;
+  if TypeDeclId.TreeMap.is_empty !tables then crate
+  else
+    let types = ref crate.type_decls in
+    let ids = ref TypeDeclId.TreeMap.empty in
+    let fresh =
+      ref
+        (TypeDeclId.Map.fold
+           (fun id _ n -> max n (1 + TypeDeclId.to_int id))
+           !types 0)
+    in
+    let add_view id fields =
+      let d : type_decl =
+        [%silent_unwrap_opt_span] None (TypeDecls.find_opt id !types)
+      in
+      let span = d.item_meta.span in
+      let payload_id = TypeDeclId.of_int !fresh in
+      incr fresh;
+      let name =
+        d.item_meta.name @ [ PeIdent ("OpaqueValue", Disambiguator.zero) ]
+      in
+      let item_meta = { d.item_meta with name } in
+      let payload = { d with def_id = payload_id; item_meta } in
+      let generics = generic_args_of_params (Some span) d.generics in
+      let carrier = TAdt { id = payload_id; generics; builtin = None } in
+      let mk field_name field_ty =
+        {
+          span;
+          attr_info = d.item_meta.attr_info;
+          field_name;
+          field_ty;
+          is_positional = false;
+        }
+      in
+      let fs =
+        FieldId.Map.bindings fields
+        |> List.mapi (fun n (fid, ty) ->
+               let ix = FieldId.of_int (n + 1) in
+               ids :=
+                 TypeDeclId.TreeMap.add id
+                   (FieldId.Map.add fid ix
+                      (Option.value ~default:FieldId.Map.empty
+                         (TypeDeclId.TreeMap.find_opt id !ids)))
+                   !ids;
+               mk ("read_" ^ FieldId.to_string fid) ty)
+      in
+      let kind = Struct (mk "source" carrier :: fs) in
+      types :=
+        TypeDeclId.Map.of_list
+          (TypeDeclId.Map.bindings !types
+          @ [
+              (payload_id, Ok payload);
+              ( id,
+                Ok
+                  {
+                    d with
+                    kind;
+                    layout = [];
+                    monomorphic_layouts = [];
+                    marker_traits = None;
+                  } );
+            ]);
+      TypeGroup (NonRecGroup payload_id)
+    in
+    let prefix =
+      List.map
+        (fun (id, fields) -> add_view id fields)
+        (TypeDeclId.TreeMap.bindings !tables)
+    in
+    let visitor =
+      object
+        inherit [_] map_crate as super
+
+        method! visit_fun_decl env f =
+          if selected f.def_id then super#visit_fun_decl env f else f
+
+        method! visit_place env p =
+          match projected p with
+          | Some (d, _, base, fid) when TypeDeclId.TreeMap.mem d.def_id !ids ->
+              let span = d.item_meta.span in
+              let fields =
+                [%silent_unwrap] span
+                  (TypeDeclId.TreeMap.find_opt d.def_id !ids)
+              in
+              let ix =
+                [%silent_unwrap] span (FieldId.Map.find_opt fid fields)
+              in
+              { p with kind = PlaceProjection (base, Field (None, ix)) }
+          | _ -> super#visit_place env p
+      end
+    in
+    let declarations =
+      Option.map (fun groups -> prefix @ groups) crate.declarations
+    in
+    visitor#visit_crate () { crate with type_decls = !types; declarations }
+
 let apply_passes (crate : crate) : crate =
+  let crate = opaque_table_views crate in
   (* Passes that apply to the whole crate *)
   let crate = update_array_default crate in
   let crate = anon_consts_to_calls crate in
@@ -2414,12 +3074,15 @@ let apply_passes (crate : crate) : crate =
       ("fix_anon_const_initializers", fix_anon_const_initializers);
       ("erase_body_regions", erase_body_regions);
       ("remove_unreachable", remove_unreachable);
+      ("propagate_nested_returns", propagate_nested_returns);
       ("update_loop", update_loops);
       ("remove_useless_joins", remove_useless_joins);
       ( "remove_shallow_borrows_storage_live_dead",
         remove_shallow_borrows_storage_live_dead );
+      ("move_returned_mut_ref", move_returned_mut_ref);
       ("simplify_panics", simplify_panics);
       ("decompose_global_accesses", decompose_global_accesses);
+      ("forward_iterator_next", forward_iterator_next);
       ("refresh_statement_ids", refresh_statement_ids);
     ]
   in

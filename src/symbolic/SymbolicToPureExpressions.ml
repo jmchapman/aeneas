@@ -589,29 +589,47 @@ and translate_function_call_aux (call : S.call) (e : S.expr) (ctx : bs_ctx) :
               let src_ty = translate_literal_type src_ty in
               let tgt_ty = translate_literal_type tgt_ty in
               (CastLit (src_ty, tgt_ty), not (Config.backend () = Lean))
-          | CastRawPtr tgt_ty ->
-              (* We only support casts between pointers to literal types for now *)
-              let get_ty (ty : T.ty) =
+          | CastRawPtr tgt_ty -> (
+              (* A thin shared cast changes only the pointed-to type.
+                 In particular, never discard length or vtable metadata. *)
+              let thin (ty : T.ty) =
                 match ty with
-                | TRawPtr (TScalar scalar_ty, rkind) ->
-                    let mut =
-                      match rkind with
-                      | RMut -> Mut
-                      | RShared -> Const
-                    in
-                    (scalar_ty, mut)
-                | _ ->
-                    let env = bs_ctx_to_fmt_env ctx in
-                    [%craise] ctx.span
-                      ("Raw ptr casts are only supported between pointers to \
-                        literal types; found: "
-                      ^ Charon.Print.cast_kind_to_string env kind)
+                | TScalar _ | TArray _ -> true
+                | TAdt { id; _ } -> (
+                    match
+                      Charon.GAstUtils.TypeDecls.find_opt id
+                        ctx.type_ctx.llbc_type_decls
+                    with
+                    | Some { ptr_metadata = NoMetadata; _ } -> true
+                    | _ -> false)
+                | _ -> false
               in
-              let src_ty, src_mut = get_ty arg_ty in
-              let tgt_ty, tgt_mut = get_ty tgt_ty in
-              let src_ty = translate_literal_type src_ty in
-              let tgt_ty = translate_literal_type tgt_ty in
-              (CastRawPtr ((src_ty, src_mut), (tgt_ty, tgt_mut)), true)
+              match (arg_ty, tgt_ty) with
+              | TRawPtr (src, RShared), TRawPtr (dst, RShared)
+                when Config.backend () = Lean && thin src && thin dst ->
+                  (CastSharedPtr (ctx_translate_fwd_ty ctx dst), true)
+              | _ ->
+                  let get_ty (ty : T.ty) =
+                    match ty with
+                    | TRawPtr (TScalar scalar_ty, rkind) ->
+                        let mut =
+                          match rkind with
+                          | RMut -> Mut
+                          | RShared -> Const
+                        in
+                        (scalar_ty, mut)
+                    | _ ->
+                        let env = bs_ctx_to_fmt_env ctx in
+                        [%craise] ctx.span
+                          ("Expected two thin shared pointers or pointers to \
+                            literal types; found: "
+                          ^ Charon.Print.cast_kind_to_string env kind)
+                  in
+                  let src_ty, src_mut = get_ty arg_ty in
+                  let tgt_ty, tgt_mut = get_ty tgt_ty in
+                  let src_ty = translate_literal_type src_ty in
+                  let tgt_ty = translate_literal_type tgt_ty in
+                  (CastRawPtr ((src_ty, src_mut), (tgt_ty, tgt_mut)), true))
           | CastPtrExposeProvenance _ ->
               [%craise] ctx.span "Unsupported: pointer to address casts"
           | CastPtrWithExposedProvenance _ ->
@@ -1641,6 +1659,12 @@ and translate_intro_symbolic (ectx : C.eval_ctx) (p : S.mplace option)
         let qualif : texpr = { e = Qualif qualif; ty = mk_arrow v.ty dyn_ty } in
         let e = [%add_loc] mk_app ctx.span qualif v in
         (e, false)
+    | VaIndirect (fn, args) ->
+        let to_expr = tvalue_to_texpr ctx ectx in
+        let call =
+          [%add_loc] mk_apps ctx.span (to_expr fn) (List.map to_expr args)
+        in
+        (call, true)
     | VaFnDef { kind; generics } ->
         let id = translate_fn_ptr_kind ctx kind in
         let generics = ctx_translate_fwd_generic_args ctx generics in

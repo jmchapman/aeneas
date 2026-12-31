@@ -311,6 +311,65 @@ type translated_crate = {
   trait_impls : Pure.trait_impl list;
 }
 
+(* A foreign impl can bring in opaque methods which are neither fields
+   of a backend dictionary nor used by the program. In particular, a
+   slice iterator can carry a higher-ranked [find] override even when
+   only [next] is used. Retain explicit roots and every function item,
+   direct call and trait selection, including those in initializers. *)
+let select_lean_methods (ctx : trans_ctx) =
+  let module G = Charon.GAstUtils in
+  let used_funs = ref FunDeclId.TreeSet.empty in
+  let used_methods = ref [] in
+  let visitor =
+    object
+      inherit [_] LlbcAstUtils.iter_crate as super
+
+      method! visit_fun_decl_id _ id =
+        used_funs := FunDeclId.TreeSet.add id !used_funs
+
+      method! visit_fn_ptr env ptr =
+        (match ptr.kind with
+        | TraitMethod (tr, m) ->
+            used_methods := (tr.trait_decl_ref.id, m) :: !used_methods
+        | Fun _ -> ());
+        super#visit_fn_ptr env ptr
+    end
+  in
+  G.FunDecls.iter
+    (fun _ (f : fun_decl) ->
+      if f.body <> OpaqueBody then visitor#visit_fun_decl () f)
+    ctx.fun_ctx.to_extract;
+  G.GlobalDecls.iter
+    (fun _ d -> visitor#visit_global_decl () d)
+    ctx.global_decls_to_extract;
+  let needed tid mid =
+    List.mem (tid, mid) !used_methods
+    ||
+    match G.TraitDecls.find_opt tid ctx.crate.trait_decls with
+    | Some td when not td.item_meta.is_local -> (
+        match
+          match_name_find_opt ctx td.item_meta.name
+            (ExtractBuiltin.builtin_trait_decls_map ())
+        with
+        | Some info ->
+            List.mem_assoc (G.get_method_name ctx.crate tid mid) info.methods
+        | None -> true)
+    | _ -> true
+  in
+  let to_extract =
+    G.FunDecls.filter
+      (fun id (f : fun_decl) ->
+        match f.src with
+        | TraitImplFun (_, tr, mid, _) | TraitDefaultFun (tr, mid) ->
+            f.item_meta.is_local || f.item_meta.started_from
+            || f.body <> OpaqueBody
+            || FunDeclId.TreeSet.mem id !used_funs
+            || needed tr.id mid
+        | _ -> true)
+      ctx.fun_ctx.to_extract
+  in
+  { ctx with fun_ctx = { ctx.fun_ctx with to_extract } }
+
 (* TODO: factor out the return type *)
 let translate_crate_to_pure (crate : crate) (marked_ids : marked_ids) :
     trans_ctx * translated_crate =
@@ -319,6 +378,10 @@ let translate_crate_to_pure (crate : crate) (marked_ids : marked_ids) :
 
   (* Compute the translation context *)
   let trans_ctx = compute_contexts crate in
+  let trans_ctx =
+    if Config.backend () = Lean then select_lean_methods trans_ctx
+    else trans_ctx
+  in
 
   (* Translate all the type definitions *)
   let type_decls = SymbolicToPure.translate_type_decls trans_ctx in

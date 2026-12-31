@@ -59,10 +59,26 @@ let reborrow_ashared_loans (span : Meta.span) (loop_id : LoopId.id option)
           (fun r -> if RegionSet.mem (RVar (Free r)) rids then nrid else r);
         ssubst =
           (fun id ->
-            let nid = ctx.fresh_symbolic_value_id () in
-            let sv = SymbolicValueId.Map.find id absl_id_maps.sids_to_values in
-            sid_subst := (nid, sv) :: !sid_subst;
-            nid);
+            let sv =
+              [%silent_unwrap] span
+                (SymbolicValueId.Map.find_opt id absl_id_maps.sids_to_values)
+            in
+            (* A reborrow of a shared slice still observes the same elements.
+               If they carry shared borrows, their loan projectors belong to
+               the original symbolic slice. A fresh symbol without those
+               projectors would orphan subsequent shared projections. Keep
+               the identity only when no region is renamed and no mutable
+               borrow is present. Slices themselves cannot be expanded. *)
+            let infos = ctx.type_ctx.type_infos in
+            match sv.sv_ty with
+            | TSlice _
+              when ty_has_borrows (Some span) infos sv.sv_ty
+                   && (not (ty_has_mut_borrows infos sv.sv_ty))
+                   && not (ty_has_regions_in_set infos rids sv.sv_ty) -> id
+            | _ ->
+                let nid = ctx.fresh_symbolic_value_id () in
+                sid_subst := (nid, sv) :: !sid_subst;
+                nid);
         sbsubst = (fun _ -> ctx.fresh_shared_borrow_id ());
       }
       v

@@ -185,9 +185,12 @@ let compute_abs_borrows_loans_maps (span : Meta.span) (explore : abs -> bool)
             self#visit_tvalue (abs, npm) sv;
             (* Recurse with the old marker *)
             self#visit_tavalue (abs, pm) child
-        | AIgnoredMutLoan (_, child)
-        | AEndedIgnoredMutLoan { child; given_back = _; given_back_meta = _ }
-        | AIgnoredSharedLoan child ->
+        | AEndedIgnoredMutLoan { child; given_back; _ } ->
+            (* The outer id is ignored, but nested projections on the
+               returned value can still be live. *)
+            self#visit_tavalue (abs, pm) child;
+            self#visit_tavalue (abs, pm) given_back
+        | AIgnoredMutLoan (_, child) | AIgnoredSharedLoan child ->
             [%sanity_check] span (pm = PNone);
             (* Ignore the id of the loan, if there is *)
             self#visit_tavalue (abs, pm) child
@@ -219,9 +222,12 @@ let compute_abs_borrows_loans_maps (span : Meta.span) (explore : abs -> bool)
             [%sanity_check] span (pm = PNone);
             (* Process those normally *)
             super#visit_aborrow_content (abs, pm) bc
-        | AIgnoredMutBorrow (_, child)
-        | AEndedIgnoredMutBorrow { child; given_back = _; given_back_meta = _ }
-          ->
+        | AEndedIgnoredMutBorrow { child; given_back; _ } ->
+            (* The outer id is ignored, but nested projections on the
+               returned value can still be live. *)
+            self#visit_tavalue (abs, pm) child;
+            self#visit_tavalue (abs, pm) given_back
+        | AIgnoredMutBorrow (_, child) ->
             [%sanity_check] span (pm = PNone);
             (* Ignore the id of the borrow, if there is *)
             self#visit_tavalue (abs, pm) child
@@ -240,7 +246,10 @@ let compute_abs_borrows_loans_maps (span : Meta.span) (explore : abs -> bool)
             [%sanity_check] span (loans = []);
             register_borrow_proj abs pm proj
         | AEndedProjLoans { proj = _; consumed; borrows } ->
-            [%sanity_check] span (consumed = []);
+            (* Consuming a shared projection leaves metadata paired with
+               AEmpty. These entries contain no ids to register. *)
+            [%sanity_check] span
+              (List.for_all (fun (_, proj) -> proj = AEmpty) consumed);
             [%sanity_check] span (borrows = [])
         | AEndedProjBorrows { mvalues = _; loans } ->
             [%sanity_check] span (loans = [])
@@ -571,6 +580,16 @@ module MakeMatcher (M : PrimMatcher) : Matcher = struct
             [%ldebug "mut loans: matched children values"];
             M.match_amut_loans match_rec ctx0 ctx1 v0.ty pm0 id0 av0 v1.ty pm1
               id1 av1 ty av
+        | AEndedIgnoredMutLoan left, AEndedIgnoredMutLoan right ->
+            (* Match both the original loan and the projected write-back.
+               As with ignored mutable borrows, metadata comes from the left. *)
+            let child = match_arec left.child right.child in
+            let given_back = match_arec left.given_back right.given_back in
+            {
+              value =
+                ALoan (AEndedIgnoredMutLoan { left with child; given_back });
+              ty;
+            }
         | AIgnoredMutLoan _, AIgnoredMutLoan _
         | AIgnoredSharedLoan _, AIgnoredSharedLoan _ ->
             (* Those should have been filtered when destructuring the abstractions -

@@ -110,6 +110,9 @@ let ty_regions (ty : ty) : RegionId.Set.t =
       inherit [_] iter_ty as super
       method! visit_region _env r = add_region r
 
+      method! visit_TFnPtr env sg =
+        if not (TypesAnalysis.readonly_fn_ptr sg) then super#visit_TFnPtr env sg
+
       method! visit_TDynTrait env tr =
         (* Ignore the dyn traits by default *)
         if Config.type_analysis_ignore_dyn then ()
@@ -177,6 +180,10 @@ let ty_has_regions_in_pred_aux (infos : TypesAnalysis.type_infos option)
   let obj =
     object
       inherit [_] iter_ty as super
+
+      method! visit_TFnPtr env sg =
+        if not (TypesAnalysis.readonly_fn_ptr sg) then super#visit_TFnPtr env sg
+
       method! visit_region _ r = if pred r then raise Found
 
       method! visit_TAdt env tref =
@@ -320,7 +327,14 @@ let ty_refresh_regions (span : Meta.span option)
   in
   let visitor =
     object
-      inherit [_] map_ty
+      inherit [_] map_ty as super
+
+      (* An erased function pointer has no captured regions. The
+         lifetimes in the signature are fresh at each application,
+         not borrows of the context being refreshed. *)
+      method! visit_TFnPtr env sg =
+        if TypesAnalysis.readonly_fn_ptr sg then TFnPtr sg
+        else super#visit_TFnPtr env sg
 
       method! visit_region_id _ _ =
         (* We shouldn't get there and should rather catch all the call sites *)
@@ -486,6 +500,9 @@ let raise_if_not_rty_visitor =
   object (self)
     inherit [_] iter_ty as super
 
+    method! visit_TFnPtr env sg =
+      if not (TypesAnalysis.readonly_fn_ptr sg) then super#visit_TFnPtr env sg
+
     method! visit_region _ r =
       match r with
       | RVar (Bound _) | RErased -> raise Found
@@ -512,7 +529,10 @@ let ty_is_rty (ty : ty) : bool =
 (** Small helper *)
 let raise_if_not_erased_ty_visitor =
   object (self)
-    inherit [_] iter_ty
+    inherit [_] iter_ty as super
+
+    method! visit_TFnPtr env sg =
+      if not (TypesAnalysis.readonly_fn_ptr sg) then super#visit_TFnPtr env sg
 
     method! visit_region _ r =
       match r with
@@ -541,10 +561,29 @@ let ty_erase_body_regions ty =
   in
   visitor#visit_ty () ty
 
+(* A reified function item can have explicit implied outlives predicates
+   absent from the corresponding field type. Normalize only the vacuous
+   constraints of fully erased runtime types, never a signature binder. *)
+let normalize_erased_fn_ptr = function
+  | TFnPtr sg when TypesAnalysis.readonly_fn_ptr sg ->
+      let keep = function
+        | {
+            binder_regions = [];
+            outlives = [];
+            binder_value = RErased, RErased;
+          } -> false
+        | _ -> true
+      in
+      TFnPtr { sg with outlives = List.filter keep sg.outlives }
+  | ty -> ty
+
 let ty_erase_regions ty =
   let visitor =
     object
-      inherit [_] map_ty
+      inherit [_] map_ty as super
+
+      method! visit_TFnPtr env sg =
+        normalize_erased_fn_ptr (super#visit_TFnPtr env sg)
 
       (* Preserve [RLlo] wrappers in outlives predicates, erasing the regions
          of their types as well. *)
@@ -565,6 +604,10 @@ let generic_args_only_erased_regions (x : generic_args) : bool =
 let raise_if_region_ty_visitor =
   object
     inherit [_] iter_ty as super
+
+    method! visit_TFnPtr env sg =
+      if not (TypesAnalysis.readonly_fn_ptr sg) then super#visit_TFnPtr env sg
+
     method! visit_region _ _ = raise Found
 
     method! visit_TDynTrait env tr =

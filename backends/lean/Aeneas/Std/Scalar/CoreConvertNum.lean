@@ -839,6 +839,26 @@ theorem core.convert.num.ptr_try_from_impls.TryFromU32Usize.try_from.step_spec
     exact hcast
   · refine ⟨fun habsurd => by scalar_tac, fun _ => trivial⟩
 
+/-- Byte count for the pointer width used by the Aeneas scalar model. -/
+@[expose] def Usize.byteCount : Usize :=
+  Usize.ofNatCore ((System.Platform.numBits + 7) / 8) (by
+    rw [UScalarTy.Usize_numBits_eq]
+    rcases System.Platform.numBits_eq with h | h
+    · rw [h]; decide
+    · rw [h]; decide)
+
+/-- [usize::to_le_bytes](https://doc.rust-lang.org/std/primitive.usize.html#method.to_le_bytes).
+    As with other pointer-sized operations, the extracted target and the Lean
+    scalar model must use the same pointer width. -/
+@[expose] def core.num.Usize.to_le_bytes (x : Usize) : Array U8 Usize.byteCount :=
+  .from (x.bv.toLEBytes.map UScalar.mk) (by
+    simp [Usize.byteCount, Usize.ofNatCore_val_eq])
+
+@[step]
+theorem core.num.Usize.to_le_bytes.step_spec (x : Usize) :
+    lift (core.num.Usize.to_le_bytes x) ⦃ y => y.val = x.bv.toLEBytes.map (@UScalar.mk UScalarTy.U8) ⦄ := by
+  simp only [spec_ok, lift, Array.from_val, to_le_bytes, UScalarTy.U8_numBits_eq]
+
 end Std
 
 end Aeneas

@@ -892,6 +892,7 @@ let cast_kind_to_string (env : fmt_env) (kind : cast_kind) : string =
     match kind with
     | CastLit (src, tgt) ->
         (literal_type_to_string src, literal_type_to_string tgt)
+    | CastSharedPtr ty -> ("*const _", "*const " ^ ty_to_string env true ty)
     | CastRawPtr ((src, src_mut), (tgt, tgt_mut)) ->
         let mk ty mut =
           ty_to_string env false

@@ -706,6 +706,30 @@ and eval_statement_raw (config : config) (st : statement) : stl_cm_fun =
  fun ctx ->
   [%ltrace "statement:\n" ^ statement_to_string_with_tab ctx st ^ "\n"];
   match st.kind with
+  | Assign
+      ( ({ ty = TFnPtr sg; _ } as dest),
+        UnaryOp (Cast CastFnDefToFnPtr, Constant { kind = CFnDef fn; _ }) )
+    when config.mode = SymbolicMode && TypesAnalysis.readonly_fn_ptr sg ->
+      (* Reifying a direct function item has no run-time effect. Keep the
+         exact function and generic arguments and check the resulting type
+         when binding its definition in the pure program. *)
+      [%cassert] st.span
+        (not
+           (List.exists
+              (ty_has_mut_borrows ctx.type_ctx.type_infos)
+              sg.binder_value.inputs))
+        "Indirect arguments with mutable borrows are unsupported";
+      let value = mk_fresh_symbolic_value st.span ctx dest.ty in
+      let intro e =
+        SymbolicAst.IntroSymbolic (ctx, None, value, SymbolicAst.VaFnDef fn, e)
+      in
+      let ctx, cc =
+        assign_to_place config st.span
+          (mk_tvalue_from_symbolic_value value)
+          dest ctx
+      in
+      ( [ (ctx, Unit) ],
+        cc_singleton __FILE__ __LINE__ st.span (cc_comp intro cc) )
   | Assign (p, rvalue) ->
       if
         (* We handle global assignments separately as a specific case. *)
@@ -1246,7 +1270,49 @@ and eval_function_call_symbolic (config : config) (span : Meta.span)
     (call : call) (dest : place) : stl_cm_fun =
  fun ctx ->
   match call.func with
-  | FnOpDynamic _ -> [%craise] span "Function pointers are not supported yet"
+  | FnOpDynamic (op, regions) ->
+      (* No borrowed results or mutable arguments can escape a read-only call.
+         Evaluate all operands in order and record the call before retiring
+         its argument values. Preserve the full Result effect. *)
+      let values, ctx, cc = eval_operands config span (op :: call.args) ctx in
+      let fn, args =
+        match values with
+        | fn :: args -> (fn, args)
+        | [] -> [%internal_error] span
+      in
+      let sg =
+        match fn.ty with
+        | TFnPtr sg when TypesAnalysis.readonly_fn_ptr sg -> sg
+        | _ -> [%craise] span "Unsupported indirect function signature"
+      in
+      [%sanity_check] span
+        (List.compare_lengths sg.binder_regions regions.regions = 0);
+      let sg = sg.binder_value in
+      [%cassert] span
+        (not
+           (List.exists (ty_has_mut_borrows ctx.type_ctx.type_infos) sg.inputs))
+        "Indirect arguments with mutable borrows are unsupported";
+      [%sanity_check] span
+        (List.map (fun (v : tvalue) -> v.ty) args
+         = List.map Substitute.erase_regions sg.inputs
+        && dest.ty = sg.output);
+      let ret = mk_fresh_symbolic_value_from_no_regions_ty span ctx sg.output in
+      let intro e =
+        SymbolicAst.IntroSymbolic
+          (ctx, None, ret, SymbolicAst.VaIndirect (fn, args), e)
+      in
+      let ctx =
+        List.fold_left
+          (fun ctx v -> ctx_push_dummy_var ctx (ctx.fresh_dummy_var_id ()) v)
+          ctx values
+      in
+      let ctx, cc =
+        comp (cc_comp cc intro)
+          (assign_to_place config span
+             (mk_tvalue_from_symbolic_value ret)
+             dest ctx)
+      in
+      ([ (ctx, Unit) ], cc_singleton __FILE__ __LINE__ span cc)
   | FnOpRegular func ->
       [%ltrace
         "function call:\n- call: " ^ call_to_string ctx call ^ "\n- fn_ptr : "
@@ -1495,40 +1561,26 @@ and eval_function_call_symbolic_from_inst_sig (config : config)
    * We do the general, nested borrows case here: we end abstractions, then
    * retry (because then we might end their children abstractions)
    *)
-  let abs_ids = ref abs_ids in
+  (* Ending one call abstraction can insert new loan projections in
+     another one, e.g. when returning a mutable slice of shared references.
+     Re-check eligibility after each write-back, including strict levels. *)
   let rec end_abs_with_no_loans ctx =
-    (* Find the abstractions which don't contain loans *)
-    let no_loans_abs, with_loans_abs =
-      List.partition
-        (fun abs_id ->
-          (* Lookup the abstraction *)
-          let abs = ctx_lookup_abs ctx abs_id in
-          (* Check if it has parents *)
+    let eligible id =
+      match ctx_lookup_abs_opt ctx id with
+      | None -> false
+      | Some abs ->
           AbsId.Set.is_empty abs.parents
-          (* Check if it contains non-ignored loans *)
           && Option.is_none
                (InterpBorrowsCore.get_first_non_ignored_aloan_in_abs span abs 0
                   (-1))
-          (* Check that we are allowed to end it (this is not the case for
-             instance if it owns the static region and still contains
-             borrows: see [abs_is_endable]) *)
-          && abs_is_endable ctx abs)
-        !abs_ids
+          && abs_is_endable ctx abs
     in
-    (* Check if there are abstractions to end *)
-    if no_loans_abs <> [] then (
-      (* Update the reference to the list of asbtraction ids, for the recursive calls *)
-      abs_ids := with_loans_abs;
-      (* End the abstractions which can be ended *)
-      let no_loans_abs =
-        AbsIdWithLevelSet.of_list
-          (List.map (fun abs_id -> { abs_id; level = 0 }) no_loans_abs)
-      in
-      let ctx, cc = InterpBorrows.end_abs_set config span no_loans_abs ctx in
-      (* Recursive call *)
-      comp cc (end_abs_with_no_loans ctx))
-    else (* No abstractions to end: continue *)
-      (ctx, fun e -> e)
+    match List.find_opt eligible abs_ids with
+    | None -> (ctx, fun e -> e)
+    | Some abs_id ->
+        let ids = AbsIdWithLevelSet.singleton { abs_id; level = 0 } in
+        let ctx, cc = InterpBorrows.end_abs_set config span ids ctx in
+        comp cc (end_abs_with_no_loans ctx)
   in
   (* Try to end the abstractions with no loans if:
    * - the option is enabled

@@ -6,6 +6,29 @@ open SCC
 
 let log = Logging.types_analysis_log
 
+(** Closed function pointers carry code, not the references supplied on each
+    call. Limit the initial model to safe Rust calls with shared inputs, no
+    captured lifetime and scalar or array results. *)
+let readonly_fn_ptr (binder : fun_sig region_binder) =
+  let rec data = function
+    | TScalar _ -> true
+    | TArray (t, _, _) -> data t
+    | _ -> false
+  in
+  let rec input = function
+    | TRef ((RVar (Bound _) | RErased), t, RShared) -> input t
+    | TSlice (t, _) | TArray (t, _, _) -> input t
+    | TAdt { generics = { regions = []; types = []; trait_refs = []; _ }; _ }
+    | TScalar _ -> true
+    | _ -> false
+  in
+  let sg = binder.binder_value in
+  (not sg.is_unsafe)
+  && sg.abi = RustcExternAbiRust
+  && (not sg.is_variadic) && sg.inputs <> []
+  && List.for_all input sg.inputs
+  && data sg.output
+
 type subtype_info = {
   under_borrow : bool;  (** Are we inside a borrow? *)
   under_mut_borrow : bool;  (** Are we inside a mut borrow? *)
@@ -485,6 +508,7 @@ let analyze_full_ty (span : Meta.span option) (updated : bool ref)
         in
         (* Return *)
         { ty_info with mut_regions }
+    | TFnPtr sg when readonly_fn_ptr sg -> ty_info
     | TFnPtr fn_sig ->
         let { Types.inputs; output; _ } = fn_sig.binder_value in
         (* Just dive into the arrow *)

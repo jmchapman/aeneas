@@ -519,7 +519,12 @@ let rec extract_ty (span : Meta.span) (ctx : extraction_ctx) (fmt : F.formatter)
           let ctx = ctx_add span (TypeVarId (Method, self.index)) varname ctx in
           F.pp_print_string fmt "(fun";
           F.pp_print_space fmt ();
-          F.pp_print_string fmt varname;
+          (* Like method type parameters, an existential self type inside a
+             trait field has no term from which Lean can infer a universe.
+             Keep ordinary function signatures polymorphic. *)
+          if backend () = Lean && Option.is_some ctx.trait_decl_id then
+            F.pp_print_string fmt ("(" ^ varname ^ " : Type)")
+          else F.pp_print_string fmt varname;
           F.pp_print_space fmt ();
           F.pp_print_string fmt "=>";
           F.pp_print_space fmt ();
@@ -555,7 +560,8 @@ and extract_trait_decl_ref (span : Meta.span) (ctx : extraction_ctx)
 
 and extract_generic_args (span : Meta.span) (ctx : extraction_ctx)
     (fmt : F.formatter) (no_params_tys : TypeDeclId.TreeSet.t)
-    ?(explicit : explicit_info option = None) (generics : generic_args) : unit =
+    ?(transports = []) ?(explicit : explicit_info option = None)
+    (generics : generic_args) : unit =
   let { types; const_generics; trait_refs } = generics in
   if backend () <> HOL4 then (
     (* Filter the input parameters if some of them are implicit *)
@@ -583,11 +589,14 @@ and extract_generic_args (span : Meta.span) (ctx : extraction_ctx)
       Collections.List.iter_link (F.pp_print_space fmt)
         (extract_const_generic span ctx fmt ~inside:true)
         const_generics));
-  if trait_refs <> [] then (
-    F.pp_print_space fmt ();
-    Collections.List.iter_link (F.pp_print_space fmt)
-      (extract_trait_ref span ctx fmt no_params_tys ~inside:true)
-      trait_refs)
+  List.iteri
+    (fun i tr ->
+      F.pp_print_space fmt ();
+      let proof = List.assoc_opt i transports in
+      Option.iter (fun h -> F.pp_print_string fmt ("(" ^ h ^ " ▸ ")) proof;
+      extract_trait_ref span ctx fmt no_params_tys ~inside:true tr;
+      if Option.is_some proof then F.pp_print_string fmt ")")
+    trait_refs
 
 (** We sometimes need to ignore references to `Self` when generating the code,
     espcially when we project associated items. For this reason we have a
@@ -609,7 +618,8 @@ and extract_trait_instance_id_if_not_self (span : Meta.span)
 
 and extract_trait_instance_id (span : Meta.span) (ctx : extraction_ctx)
     (fmt : F.formatter) (no_params_tys : TypeDeclId.TreeSet.t) ~(inside : bool)
-    (trait_ref : trait_decl_ref) (id : trait_instance_id) : unit =
+    ?(transports = []) (trait_ref : trait_decl_ref) (id : trait_instance_id) :
+    unit =
   let add_brackets (s : string) =
     if backend () = Coq then "(" ^ s ^ ")" else s
   in
@@ -686,7 +696,8 @@ and extract_trait_instance_id (span : Meta.span) (ctx : extraction_ctx)
       let use_brackets = generics <> empty_generic_args && inside in
       if use_brackets then F.pp_print_string fmt "(";
       F.pp_print_string fmt name;
-      extract_generic_args span ctx fmt no_params_tys ~explicit generics;
+      extract_generic_args span ctx fmt no_params_tys ~explicit ~transports
+        generics;
       if use_brackets then F.pp_print_string fmt ")"
   | Clause var ->
       let origin, id = origin_from_de_bruijn_var var in
@@ -773,6 +784,7 @@ let extract_type_decl_register_names (ctx : extraction_ctx) (def : type_decl) :
     | Some info -> info.extract_name
   in
   let ctx = ctx_add span (TypeId (TAdtId def.def_id)) def_name ctx in
+  let ctx = reserve_lean_namespace def_name ctx in
   (* Compute and register:
    * - the variant names, if this is an enumeration
    * - the field names, if this is a structure

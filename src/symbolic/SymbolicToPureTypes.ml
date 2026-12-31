@@ -186,6 +186,11 @@ let rec translate_sty (span : Meta.span option) (ty : T.ty) : ty =
         (generics = TypesUtils.empty_generic_args)
         "Unimplemented";
       TTraitType (trait_ref, type_name)
+  | TFnPtr binder when readonly_fn_ptr binder ->
+      let sg = binder.binder_value in
+      mk_arrows
+        (List.map (translate span) sg.inputs)
+        (mk_result_ty (translate span sg.output))
   | TFnDef _ | TFnPtr _ ->
       [%craise_opt_span] span "Arrow types are not supported yet"
   | TDynTrait _ ->
@@ -419,6 +424,11 @@ let rec translate_fwd_ty (span : Meta.span option) (decls_ctx : C.decls_ctx)
           let subst = make_subst_from_generics sg.generics generics in
           ty_substitute subst sigs.ty
       | T.TraitMethod _ -> [%craise_opt_span] span "Unimplemented")
+  | TFnPtr binder when readonly_fn_ptr binder ->
+      let sg = binder.binder_value in
+      mk_arrows
+        (List.map translate sg.inputs)
+        (mk_result_ty (translate sg.output))
   | TFnPtr _ -> [%craise_opt_span] span "Arrow types are not supported yet"
   | TDynTrait { binder } ->
       let params, _predicates =
@@ -536,6 +546,7 @@ and compute_back_ty_num_levels (span : Meta.span option)
           (generics = TypesUtils.empty_generic_args)
           "Unimplemented";
         save_count outer_regions
+    | TFnPtr binder when readonly_fn_ptr binder -> save_count outer_regions
     | TFnDef _ | TFnPtr _ ->
         [%craise_opt_span] span "Arrow types are not supported yet"
     | TDynTrait _ ->
@@ -671,6 +682,7 @@ and translate_back_ty_aux (span : Meta.span option) (decls_ctx : C.decls_ctx)
           (generics = TypesUtils.empty_generic_args)
           "Unimplemented";
         stop outer_regions ty
+    | TFnPtr binder when readonly_fn_ptr binder -> stop outer_regions ty
     | TFnDef _ | TFnPtr _ ->
         [%craise_opt_span] span "Arrow types are not supported yet"
     | TDynTrait _ ->

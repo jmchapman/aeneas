@@ -288,6 +288,7 @@ let compute_regions_hierarchy_for_sig (span : Meta.span option) (crate : crate)
           (check_non_normalizable_trait_ref_kind trait_ref.kind);
         (* We have nothing to do *)
         ()
+    | TFnPtr sg when TypesAnalysis.readonly_fn_ptr sg -> ()
     | TFnPtr binder ->
         (* TODO: *)
         [%cassert_opt_span] span

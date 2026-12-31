@@ -856,10 +856,16 @@ and aborrow_content_to_given_back_aux ~(filter : bool)
         let ty = translate_fwd_ty (Some ctx.span) ctx.decls_ctx ty in
         (ctx, Some (mk_ignored_pat ty))
 
-and aproj_to_given_back_aux (_abs_level : abs_level)
-    (_current_level : abs_level) (mp : mplace option) (aproj : V.aproj)
-    (ty : T.ty) (ctx : bs_ctx) : bs_ctx * tpat option =
+and aproj_to_given_back_aux (abs_level : abs_level) (current_level : abs_level)
+    (mp : mplace option) (aproj : V.aproj) (ty : T.ty) (ctx : bs_ctx) :
+    bs_ctx * tpat option =
   match aproj with
+  | V.AProjLoans { consumed = []; borrows = []; _ }
+    when current_level < abs_level ->
+      (* A pending input loan belongs to the outer level. The strict
+         level binds the write-back only. The outer loan will still be
+         checked and consumed when its own level ends. *)
+      (ctx, None)
   | V.AEndedProjLoans { proj = _; consumed; borrows } ->
       [%cassert] ctx.span (borrows = []) "Unimplemented";
       (match consumed with
